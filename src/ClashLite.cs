@@ -687,6 +687,7 @@ namespace ClashLite
         private string pendingText;
         private string lastText;
         private string status = "";
+        private ToolStripMenuItem statusItem;
 
         public App()
         {
@@ -696,6 +697,7 @@ namespace ClashLite
             menu = new ContextMenuStrip();
             menu.Opening += OnMenuOpening;
             menu.Closed += OnMenuClosed;
+            menu.Closing += OnMenuClosing;
             clickTimer = new System.Windows.Forms.Timer();
             clickTimer.Interval = 250;
             clickTimer.Tick += delegate { clickTimer.Stop(); ShowMenu(); };
@@ -761,6 +763,7 @@ namespace ClashLite
             menu = new ContextMenuStrip();
             menu.Opening += OnMenuOpening;
             menu.Closed += OnMenuClosed;
+            menu.Closing += OnMenuClosing;
             tray.ContextMenuStrip = menu;
             try { menu.Show(clickPos); }
             catch (Exception ex) { Paths.Log("menu show retry failed: " + ex.Message); }
@@ -769,13 +772,27 @@ namespace ClashLite
         private void OnMenuClosed(object sender, ToolStripDropDownClosedEventArgs e)
         {
             menuOpen = false;
+            statusItem = null;
             ApplyTrayText();
+        }
+
+        private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) e.Cancel = true;
         }
 
         private void SetStatus(string text)
         {
             status = text;
-            Post(delegate { UpdateTrayText(); });
+            Post(delegate
+            {
+                if (statusItem != null && !statusItem.IsDisposed)
+                {
+                    statusItem.Text = text;
+                    statusItem.Available = !string.IsNullOrEmpty(text);
+                }
+                UpdateTrayText();
+            });
         }
 
         private bool ProxyPointsToUs()
@@ -1093,12 +1110,10 @@ namespace ClashLite
             ToolStripMenuItem head = new ToolStripMenuItem("ClashLite · " + state);
             head.Enabled = false;
             menu.Items.Add(head);
-            if (!string.IsNullOrEmpty(this.status))
-            {
-                ToolStripMenuItem last = new ToolStripMenuItem(this.status);
-                last.Enabled = false;
-                menu.Items.Add(last);
-            }
+            statusItem = new ToolStripMenuItem(this.status);
+            statusItem.Enabled = false;
+            statusItem.Available = !string.IsNullOrEmpty(this.status);
+            menu.Items.Add(statusItem);
 
             if (busy)
             {
