@@ -676,8 +676,8 @@ namespace ClashLite
         private ContextMenuStrip menu;
         private readonly Control marshaller = new Control();
         private readonly System.Windows.Forms.Timer timer;
-        private readonly System.Windows.Forms.Timer clickTimer;
         private Point clickPos;
+        private DateTime suppressFocusClose = DateTime.MinValue;
         private List<Group> groups = new List<Group>();
         private Dictionary<string, int> delays = new Dictionary<string, int>();
         private volatile bool busy;
@@ -698,9 +698,6 @@ namespace ClashLite
             menu.Opening += OnMenuOpening;
             menu.Closed += OnMenuClosed;
             menu.Closing += OnMenuClosing;
-            clickTimer = new System.Windows.Forms.Timer();
-            clickTimer.Interval = 250;
-            clickTimer.Tick += delegate { clickTimer.Stop(); ShowMenu(); };
             tray = new NotifyIcon();
             tray.Icon = LoadTrayIcon();
             tray.Visible = true;
@@ -709,10 +706,8 @@ namespace ClashLite
             {
                 if (e.Button != MouseButtons.Left) return;
                 clickPos = Cursor.Position;
-                clickTimer.Stop();
-                clickTimer.Start();
+                ShowMenu();
             };
-            tray.DoubleClick += delegate { clickTimer.Stop(); ToggleProxy(); };
             tray.Text = "ClashLite";
             timer = new System.Windows.Forms.Timer();
             timer.Interval = 3000;
@@ -756,6 +751,7 @@ namespace ClashLite
 
         private void ShowMenu()
         {
+            if (menu.Visible) return;
             try { menu.Show(clickPos); return; }
             catch (Exception ex) { Paths.Log("menu show failed: " + ex.Message + " -> recreate"); }
             try { menu.Dispose(); } catch { }
@@ -773,12 +769,20 @@ namespace ClashLite
         {
             menuOpen = false;
             statusItem = null;
+            suppressFocusClose = DateTime.MinValue;
             ApplyTrayText();
         }
 
         private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
         {
-            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) e.Cancel = true;
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) { e.Cancel = true; return; }
+            if (e.CloseReason == ToolStripDropDownCloseReason.AppFocusChange && DateTime.Now < suppressFocusClose) e.Cancel = true;
+            Paths.Log("menu closing: " + e.CloseReason + " cancel=" + e.Cancel);
+        }
+
+        private void OnSubMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
+        {
+            if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) suppressFocusClose = DateTime.Now.AddSeconds(2);
         }
 
         private void SetStatus(string text)
@@ -1150,6 +1154,7 @@ namespace ClashLite
                 ? "节点：（未加载）"
                 : "节点：" + primary.Name + " → " + (string.IsNullOrEmpty(primary.Now) ? "-" : primary.Now) + DelaySuffix(primary.Now));
             nodeMenu.Enabled = !busy;
+            nodeMenu.DropDown.Closing += OnSubMenuClosing;
             if (primary == null)
             {
                 ToolStripMenuItem na = new ToolStripMenuItem(core.Running ? "（暂无数据，右键菜单可刷新）" : "（内核未运行）");
@@ -1199,7 +1204,6 @@ namespace ClashLite
             exit.Click += delegate
             {
                 timer.Stop();
-                clickTimer.Stop();
                 tray.Visible = false;
                 core.Stop();
                 if (SystemProxy.IsEnabled() && ProxyPointsToUs())
@@ -1270,6 +1274,7 @@ namespace ClashLite
             foreach (Group g in groups) if (primary == null || g.Name != primary.Name) others.Add(g);
             if (others.Count == 0) return null;
             ToolStripMenuItem root = new ToolStripMenuItem("其他策略组");
+            root.DropDown.Closing += OnSubMenuClosing;
             foreach (Group g in others)
             {
                 bool selectable = g.Type == "Selector";
@@ -1281,6 +1286,7 @@ namespace ClashLite
                     continue;
                 }
                 Group gg = g;
+                gm.DropDown.Closing += OnSubMenuClosing;
                 ToolStripMenuItem test = new ToolStripMenuItem("测速");
                 test.Enabled = core.Running && !busy;
                 test.Click += delegate { RunDelayTest(gg, false); };
