@@ -677,8 +677,6 @@ namespace ClashLite
         private readonly Control marshaller = new Control();
         private readonly System.Windows.Forms.Timer timer;
         private Point clickPos;
-        private Point lastMenuPos;
-        private DateTime reopenUntil = DateTime.MinValue;
         private List<Group> groups = new List<Group>();
         private Dictionary<string, int> delays = new Dictionary<string, int>();
         private volatile bool busy;
@@ -771,27 +769,23 @@ namespace ClashLite
             menuOpen = false;
             statusItem = null;
             ApplyTrayText();
-            bool reopen = DateTime.Now < reopenUntil;
-            reopenUntil = DateTime.MinValue;
-            if (!reopen) return;
-            clickPos = lastMenuPos;
-            Post(delegate { ShowMenu(); });
         }
 
         private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
         {
-            // 不能拦 AppFocusChange：取消后菜单失去捕获，点外面再也关不掉
+            // 只拦 ItemClicked；取消 AppFocusChange 会让菜单失去捕获、点外面再也关不掉
             if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) { e.Cancel = true; return; }
-            try { lastMenuPos = ((ToolStripDropDown)sender).Location; } catch { }
             Paths.Log("menu closing: " + e.CloseReason);
         }
 
         private void OnSubMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
         {
             if (e.CloseReason != ToolStripDropDownCloseReason.ItemClicked) return;
-            // 子菜单项点击会让根菜单以 AppFocusChange 关闭；允许它关，随即原位重开
-            reopenUntil = DateTime.Now.AddMilliseconds(350);
-            try { lastMenuPos = menu.Location; } catch { }
+            // 拦下框架的关闭，菜单链保持激活；随后只把该子菜单自己优雅收起
+            e.Cancel = true;
+            ToolStripDropDown dd = sender as ToolStripDropDown;
+            if (dd == null) return;
+            Post(delegate { try { dd.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { } });
         }
 
         private void SetStatus(string text)
