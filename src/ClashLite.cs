@@ -803,7 +803,40 @@ namespace ClashLite
             {
                 try { dd.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { }
                 ReactivateMenu();
+                RequestMenuRefresh();
             });
+        }
+
+        private bool refreshQueued;
+
+        private void RequestMenuRefresh()
+        {
+            if (!menu.Visible || refreshQueued) return;
+            refreshQueued = true;
+            Post(delegate
+            {
+                refreshQueued = false;
+                // 有子菜单展开时重建会把展开状态弄乱，等它们收起后的下一次刷新
+                if (!menu.Visible || AnyDropDownOpen()) return;
+                BuildMenuItems();
+            });
+        }
+
+        private bool AnyDropDownOpen()
+        {
+            return DropDownListVisible(menu.Items);
+        }
+
+        private static bool DropDownListVisible(ToolStripItemCollection items)
+        {
+            foreach (ToolStripItem it in items)
+            {
+                ToolStripDropDownItem di = it as ToolStripDropDownItem;
+                if (di == null || !di.HasDropDownItems) continue;
+                if (di.DropDown.Visible) return true;
+                if (DropDownListVisible(di.DropDown.Items)) return true;
+            }
+            return false;
         }
 
         private void ReactivateMenu()
@@ -917,7 +950,7 @@ namespace ClashLite
                 }
                 if (text.Length > 63) text = text.Substring(0, 63);
                 pendingText = text;
-                if (menuOpen) return;
+                if (menuOpen) { RequestMenuRefresh(); return; }
                 ApplyTrayText();
             }
             catch { }
@@ -1161,6 +1194,11 @@ namespace ClashLite
         private void OnMenuOpening(object sender, CancelEventArgs e)
         {
             menuOpen = true;
+            BuildMenuItems();
+        }
+
+        private void BuildMenuItems()
+        {
             menu.Items.Clear();
             string state = busy ? busyText : (core.Running ? "运行中 · 127.0.0.1:" + cfg.MixedPort : "已停止");
             ToolStripMenuItem head = new ToolStripMenuItem("ClashLite · " + state);
