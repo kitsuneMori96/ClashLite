@@ -677,6 +677,7 @@ namespace ClashLite
         private readonly Control marshaller = new Control();
         private readonly System.Windows.Forms.Timer timer;
         private Point clickPos;
+        private DateTime lastSubMenuClick = DateTime.MinValue;
         private List<Group> groups = new List<Group>();
         private Dictionary<string, int> delays = new Dictionary<string, int>();
         private volatile bool busy;
@@ -771,21 +772,69 @@ namespace ClashLite
             ApplyTrayText();
         }
 
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
         private void OnMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
         {
-            // 只拦 ItemClicked；取消 AppFocusChange 会让菜单失去捕获、点外面再也关不掉
             if (e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) { e.Cancel = true; return; }
+            // 焦点被任务栏/其他窗口抢走时，只要鼠标还在菜单上就夺回前台，
+            // 否则菜单会留在屏幕上但无法操作；鼠标在菜单外则按正常逻辑关闭
+            if (e.CloseReason == ToolStripDropDownCloseReason.AppFocusChange
+                && (CursorInsideMenus() || DateTime.Now - lastSubMenuClick < TimeSpan.FromMilliseconds(400)))
+            {
+                e.Cancel = true;
+                Paths.Log("menu closing: AppFocusChange stolen -> reactivate");
+                Post(delegate { ReactivateMenu(); });
+                return;
+            }
             Paths.Log("menu closing: " + e.CloseReason);
         }
 
         private void OnSubMenuClosing(object sender, ToolStripDropDownClosingEventArgs e)
         {
             if (e.CloseReason != ToolStripDropDownCloseReason.ItemClicked) return;
-            // 拦下框架的关闭，菜单链保持激活；随后只把该子菜单自己优雅收起
+            // 拦下框架的关闭，菜单链保持激活；随后只把该子菜单自己优雅收起并夺回前台
             e.Cancel = true;
+            lastSubMenuClick = DateTime.Now;
             ToolStripDropDown dd = sender as ToolStripDropDown;
             if (dd == null) return;
-            Post(delegate { try { dd.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { } });
+            Post(delegate
+            {
+                try { dd.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { }
+                ReactivateMenu();
+            });
+        }
+
+        private void ReactivateMenu()
+        {
+            if (!menu.Visible) return;
+            bool ok = false;
+            try { ok = SetForegroundWindow(menu.Handle); } catch { }
+            if (ok) return;
+            // 夺不回前台就干脆关掉，避免留下看得见却点不动的菜单
+            Paths.Log("reactivate failed -> close menu");
+            try { menu.Close(ToolStripDropDownCloseReason.CloseCalled); } catch { }
+        }
+
+        private bool CursorInsideMenus()
+        {
+            Point p = Cursor.Position;
+            if (menu.Visible && menu.RectangleToScreen(menu.ClientRectangle).Contains(p)) return true;
+            return DropDownListContains(menu.Items, p);
+        }
+
+        private static bool DropDownListContains(ToolStripItemCollection items, Point p)
+        {
+            foreach (ToolStripItem it in items)
+            {
+                ToolStripDropDownItem di = it as ToolStripDropDownItem;
+                if (di == null || !di.HasDropDownItems) continue;
+                ToolStripDropDown dd = di.DropDown;
+                if (dd.Visible && dd.RectangleToScreen(dd.ClientRectangle).Contains(p)) return true;
+                if (dd.Visible && DropDownListContains(dd.Items, p)) return true;
+            }
+            return false;
         }
 
         private void SetStatus(string text)
