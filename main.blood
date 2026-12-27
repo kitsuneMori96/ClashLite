@@ -1,0 +1,17 @@
+namespace clashlite
+
+fn run() -> u8 needs { std.mem.Arena, std.sys.Clock, std.sys.Net, TrayWin, SysWin } {
+    if !single_instance() { return 0u8 }
+    tray_start()
+    defer tray_join()
+    tray_set_tip("ClashLite")
+    let _ = port_open(7890u16)
+    sleep_ms(50u32)
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.mem.Arena, std.sys.Host, TrayWin, SysWin } {
+        run()
+    }
+}

@@ -1,0 +1,294 @@
+<#
+.SYNOPSIS
+    Reproducible developer loop for ClashLite: check, test, lint and build.
+
+.DESCRIPTION
+    Prepares the toolchain environment (Blood on PATH, BLOOD_CC, MSVC include/lib variables from
+    vcvars64.bat) and then runs the selected tasks from the repository root. Blood's `ui` package
+    compiles a Windows C shell, so test/build need the MSVC environment even for pure-logic tests.
+
+    Toolchain discovery order:
+      Blood:  -Blood parameter, $env:BLOOD_EXE, `blood` on PATH, $env:BLOOD_HOME\bin,
+              %LOCALAPPDATA%\Programs\Blood\bin, %USERPROFILE%\.blood\bin
+      Clang:  $env:BLOOD_CC, `clang.exe` on PATH, %ProgramFiles%\LLVM\bin, D:\soft\SDK\llvm_admin\LLVM\bin
+      MSVC:   existing INCLUDE/LIB, vswhere, well-known Build Tools / Visual Studio paths
+
+.PARAMETER Task
+    all (default), check, test, lint, build, or run. `all` = check, test, lint, build.
+
+.PARAMETER Dev
+    Build with `--dev` (-O0, keeps dbg output). Applies to build/run.
+
+.PARAMETER OutFile
+    Output executable for build/run. Defaults to <repo>\clashlite.exe.
+
+.EXAMPLE
+    pwsh -NoProfile -File scripts/build.ps1
+    pwsh -NoProfile -File scripts/build.ps1 -Task test
+#>
+[CmdletBinding()]
+param(
+    [ValidateSet('all', 'check', 'test', 'lint', 'build', 'run')]
+    [string]$Task = 'all',
+    [string]$Blood = '',
+    [string]$OutFile = '',
+    [switch]$Dev
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+$repoRoot = Split-Path -Parent $PSScriptRoot
+Set-Location $repoRoot
+
+function Find-Executable {
+    param([string[]]$Candidates, [string]$Label)
+    foreach ($c in $Candidates) {
+        if ([string]::IsNullOrWhiteSpace($c)) { continue }
+        if (Test-Path -LiteralPath $c -PathType Leaf) { return (Resolve-Path -LiteralPath $c).Path }
+    }
+    $cmd = Get-Command $Label -ErrorAction SilentlyContinue
+    if ($null -ne $cmd) { return $cmd.Source }
+    return $null
+}
+
+# --- Blood -------------------------------------------------------------------------------------
+$bloodCandidates = @(
+    $Blood,
+    $env:BLOOD_EXE,
+    $(if ($env:BLOOD_HOME) { Join-Path $env:BLOOD_HOME 'bin\blood.exe' }),
+    $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe' }),
+    $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.blood\bin\blood.exe' })
+)
+$bloodExe = Find-Executable -Candidates $bloodCandidates -Label 'blood.exe'
+if (-not $bloodExe) {
+    throw 'Blood was not found. Install Blood 0.0.22 and put its bin directory on PATH, or pass -Blood <path-to-blood.exe>.'
+}
+$bloodDir = Split-Path -Parent $bloodExe
+if (($env:PATH -split ';') -notcontains $bloodDir) { $env:PATH = "$bloodDir;$env:PATH" }
+
+# --- Clang (BLOOD_CC) ---------------------------------------------------------------------------
+$clangCandidates = @(
+    $env:BLOOD_CC,
+    $(if (${env:ProgramFiles}) { Join-Path ${env:ProgramFiles} 'LLVM\bin\clang.exe' }),
+    'D:\soft\SDK\llvm_admin\LLVM\bin\clang.exe'
+)
+$clangExe = Find-Executable -Candidates $clangCandidates -Label 'clang.exe'
+if (-not $clangExe) {
+    throw 'clang.exe was not found. Install LLVM/Clang and set BLOOD_CC to clang.exe (or put clang on PATH).'
+}
+$clangDir = Split-Path -Parent $clangExe
+$env:BLOOD_CC = $clangExe
+if (($env:PATH -split ';') -notcontains $clangDir) { $env:PATH = "$clangDir;$env:PATH" }
+
+# --- MSVC environment (needed when linking the ui package C shell) -------------------------------
+if (-not ($env:INCLUDE -and $env:LIB)) {
+    $vcvarsCandidates = New-Object System.Collections.Generic.List[string]
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
+        $installPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null | Select-Object -First 1
+        if ($installPath) {
+            $vcvarsCandidates.Add((Join-Path $installPath 'VC\Auxiliary\Build\vcvars64.bat'))
+        }
+    }
+    $vcvarsCandidates.Add('D:\soft\BuildTools\VC\Auxiliary\Build\vcvars64.bat')
+    foreach ($edition in 'Enterprise', 'Professional', 'Community', 'BuildTools') {
+        $vcvarsCandidates.Add("C:\Program Files\Microsoft Visual Studio\2022\$edition\VC\Auxiliary\Build\vcvars64.bat")
+        $vcvarsCandidates.Add("C:\Program Files (x86)\Microsoft Visual Studio\2022\$edition\VC\Auxiliary\Build\vcvars64.bat")
+    }
+    $vcvars = $vcvarsCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $vcvars) {
+        throw 'vcvars64.bat was not found. Install Visual Studio Build Tools with the C++ workload, or run this script from a Developer PowerShell where INCLUDE and LIB are already set.'
+    }
+    $vcEnvLines = & cmd.exe /c "call `"$vcvars`" >nul 2>&1 && set"
+    if ($LASTEXITCODE -ne 0) { throw "Failed to load the MSVC environment from $vcvars" }
+    $keep = @('INCLUDE', 'LIB', 'LIBPATH', 'PATH', 'WindowsSdkDir', 'WindowsSDKVersion', 'VCToolsInstallDir', 'VCToolsVersion', 'UCRTVersion', 'VCINSTALLDIR')
+    foreach ($line in $vcEnvLines) {
+        $eq = $line.IndexOf('=')
+        if ($eq -le 0) { continue }
+        $name = $line.Substring(0, $eq)
+        if ($keep -contains $name) {
+            Set-Item -Path "env:$name" -Value $line.Substring($eq + 1)
+        }
+    }
+    # vcvars prepends its own PATH entries and can drop our tool directories; restore them.
+    $prefix = @($bloodDir, $clangDir)
+    $env:PATH = (($prefix + ($env:PATH -split ';') | Select-Object -Unique) -join ';')
+}
+
+# --- Task runner --------------------------------------------------------------------------------
+function Invoke-Blood {
+    param([string[]]$Arguments)
+    Write-Host "> blood $($Arguments -join ' ')"
+    & $bloodExe @Arguments
+    if ($LASTEXITCODE -ne 0) {
+        throw "blood $($Arguments[0]) failed with exit code $LASTEXITCODE"
+    }
+}
+
+function Invoke-ProjectLint {
+    $files = Get-ChildItem -LiteralPath $repoRoot -Filter '*.blood' -File | Sort-Object Name | ForEach-Object { $_.Name }
+    if ($files.Count -eq 0) { throw 'No .blood files found to lint.' }
+    Invoke-Blood -Arguments (@('lint') + $files)
+}
+
+# --- Windows exe icon ---------------------------------------------------------------------------
+# Blood has no manifest field for a Windows icon resource, so after linking we embed
+# `assets/clashlite.ico` with the Win32 resource-update API: each image becomes RT_ICON
+# (id 1..N) and the directory becomes RT_GROUP_ICON (id 101, the id `win/icon_win.c` loads).
+if (-not ('ClashLiteExeIcon' -as [type])) {
+    Add-Type -TypeDefinition @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public static class ClashLiteExeIcon {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern IntPtr BeginUpdateResourceW(string fileName, bool deleteExisting);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool UpdateResourceW(IntPtr hUpdate, IntPtr type, IntPtr name, ushort language, byte[] data, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool EndUpdateResourceW(IntPtr hUpdate, bool discard);
+
+    const int RT_ICON = 3;
+    const int RT_GROUP_ICON = 14;
+    const ushort LANG = 0x0409;
+    const int GROUP_ICON_ID = 101;
+
+    static byte[] Slice(byte[] src, int offset, int count) {
+        byte[] dst = new byte[count];
+        Buffer.BlockCopy(src, offset, dst, 0, count);
+        return dst;
+    }
+
+    public static void Embed(string exePath, string icoPath) {
+        byte[] ico = File.ReadAllBytes(icoPath);
+        if (ico.Length < 6) throw new InvalidDataException("ico too small");
+        int reserved = BitConverter.ToUInt16(ico, 0);
+        int type = BitConverter.ToUInt16(ico, 2);
+        int count = BitConverter.ToUInt16(ico, 4);
+        if (reserved != 0 || type != 1 || count <= 0) throw new InvalidDataException("not an .ico file");
+        if (6 + count * 16 > ico.Length) throw new InvalidDataException("truncated ico directory");
+
+        byte[] group = new byte[6 + count * 14];
+        Buffer.BlockCopy(ico, 0, group, 0, 6);
+        IntPtr h = BeginUpdateResourceW(exePath, false);
+        if (h == IntPtr.Zero) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "BeginUpdateResource failed");
+        bool ok = true;
+        try {
+            for (int i = 0; i < count; i++) {
+                int e = 6 + i * 16;
+                byte w = ico[e], hgt = ico[e + 1], colors = ico[e + 2];
+                ushort planes = BitConverter.ToUInt16(ico, e + 4);
+                ushort bits = BitConverter.ToUInt16(ico, e + 6);
+                int bytesInRes = BitConverter.ToInt32(ico, e + 8);
+                int offset = BitConverter.ToInt32(ico, e + 12);
+                if (offset < 0 || bytesInRes < 0 || offset + bytesInRes > ico.Length) throw new InvalidDataException("bad ico entry");
+                byte[] image = Slice(ico, offset, bytesInRes);
+                ushort id = (ushort)(i + 1);
+                if (!UpdateResourceW(h, new IntPtr(RT_ICON), new IntPtr(id), LANG, image, (uint)image.Length)) {
+                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "UpdateResource RT_ICON failed");
+                }
+                int g = 6 + i * 14;
+                group[g] = w; group[g + 1] = hgt; group[g + 2] = colors; group[g + 3] = 0;
+                BitConverter.GetBytes(planes).CopyTo(group, g + 4);
+                BitConverter.GetBytes(bits).CopyTo(group, g + 6);
+                BitConverter.GetBytes(bytesInRes).CopyTo(group, g + 8);
+                BitConverter.GetBytes(id).CopyTo(group, g + 12);
+            }
+            if (!UpdateResourceW(h, new IntPtr(RT_GROUP_ICON), new IntPtr(GROUP_ICON_ID), LANG, group, (uint)group.Length)) {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "UpdateResource RT_GROUP_ICON failed");
+            }
+        } catch {
+            ok = false;
+            throw;
+        } finally {
+            if (!EndUpdateResourceW(h, !ok)) {
+                if (ok) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(), "EndUpdateResource failed");
+            }
+        }
+    }
+}
+'@
+}
+
+function Set-ExeIcon {
+    param([string]$ExePath, [string]$IcoPath)
+    [ClashLiteExeIcon]::Embed($ExePath, $IcoPath)
+    Write-Host "> embedded icon $([System.IO.Path]::GetFileName($IcoPath)) -> $([System.IO.Path]::GetFileName($ExePath))"
+}
+
+# Blood 0.0.22 links a console-subsystem PE (`Subsystem = 3`), which spawns a console window
+# when clashlite.exe is started outside a terminal. That would steal focus from the page the
+# overlay annotates (and break page binding). Flip the PE optional-header Subsystem field to
+# Windows GUI (`2`) after linking; the CRT entry point still calls `main`.
+function Set-GuiSubsystem {
+    param([string]$ExePath)
+    $fs = [System.IO.File]::Open($ExePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
+    try {
+        $br = New-Object System.IO.BinaryReader($fs)
+        $fs.Position = 0x3C
+        $peOff = $br.ReadInt32()
+        $fs.Position = $peOff
+        $sig = $br.ReadUInt32()
+        if ($sig -ne 0x00004550) { throw "not a PE file: $ExePath" }
+        $optOff = $peOff + 4 + 20
+        $fs.Position = $optOff
+        $magic = $br.ReadUInt16()
+        if ($magic -ne 0x10B -and $magic -ne 0x20B) { throw "unknown PE optional header magic 0x$($magic.ToString('X'))" }
+        $subOff = $optOff + 68
+        $fs.Position = $subOff
+        $sub = $br.ReadUInt16()
+        if ($sub -ne 2) {
+            $fs.Position = $subOff
+            $bw = New-Object System.IO.BinaryWriter($fs)
+            $bw.Write([uint16]2)
+            $bw.Flush()
+            Write-Host "> PE subsystem $sub -> 2 (Windows GUI)"
+        }
+    } finally { $fs.Dispose() }
+}
+
+if (-not $OutFile) { $OutFile = Join-Path $repoRoot 'clashlite.exe' }
+
+# Blood's default x64 output uses AVX, unavailable on the Surface Go 4415Y.
+if (-not $env:BLOOD_CPU) { $env:BLOOD_CPU = 'generic' }
+Write-Host "Blood CPU: $env:BLOOD_CPU"
+$tasks = if ($Task -eq 'all') { @('check', 'test', 'lint', 'build') } else { @($Task) }
+Write-Host "Blood: $bloodExe"
+Write-Host "Clang: $clangExe"
+Write-Host "Tasks: $($tasks -join ', ')"
+
+# Fresh clones have no .blood package cache; package.lock requires provenance receipts, so
+# fetch dependencies once before the first check/test/build.
+if (-not (Test-Path -LiteralPath (Join-Path $repoRoot '.blood'))) {
+    Invoke-Blood -Arguments @('pkg', 'fetch')
+}
+
+foreach ($t in $tasks) {
+    switch ($t) {
+        'check' { Invoke-Blood -Arguments @('check') }
+        'test'  { Invoke-Blood -Arguments @('test') }
+        'lint'  { Invoke-ProjectLint }
+        'build' {
+            $buildArgs = @('build', 'clashlite.main', '-o', $OutFile)
+            if ($Dev) { $buildArgs = @('build', 'clashlite.main', '--dev', '-o', $OutFile) }
+            Invoke-Blood -Arguments $buildArgs
+            Set-GuiSubsystem -ExePath $OutFile
+            $ico = Join-Path $repoRoot 'assets\clashlite.ico'
+            if (Test-Path -LiteralPath $ico -PathType Leaf) {
+                Set-ExeIcon -ExePath $OutFile -IcoPath $ico
+            }
+        }
+        'run' {
+            $runArgs = @('run', 'clashlite.main')
+            if ($Dev) { $runArgs = @('run', 'clashlite.main', '--dev') }
+            Invoke-Blood -Arguments $runArgs
+        }
+    }
+}
+
+Write-Host "OK: $($tasks -join ', ')"
+
+

@@ -1,3 +1,11 @@
+.blood/
 build/
 *.log
 *.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+logs/

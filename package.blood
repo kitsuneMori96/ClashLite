@@ -1,0 +1,32 @@
+Package {
+    name: "clashlite"
+    version: "0.2.0"
+    // Compiler version this package is verified against (see README.md).
+    toolchain: "0.0.22"
+    entry: "clashlite.main"
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    // Win32 shims:
+    //   win/tray_win.c    notification-area icon, click/menu events, UI wake
+    //   win/sys_win.c     registry system proxy, single-instance mutex, mihomo process, shell open
+    // `scripts/build.ps1` embeds assets/clashlite.ico and flips the PE subsystem to GUI.
+    ffi: .Some { value: Ffi {
+        symbols: ["cl_*"]
+        windows: Link {
+            c_sources: [
+                "win/tray_win.c",
+                "win/sys_win.c",
+            ]
+            c_flags: ["-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-D_WIN32_WINNT=0x0A00"]
+            libs: ["user32", "shell32", "gdi32", "advapi32", "wininet"]
+        }
+    } }
+}

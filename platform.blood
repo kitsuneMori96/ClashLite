@@ -1,0 +1,106 @@
+namespace clashlite
+
+// Platform boundary: every Win32/FFI call in ClashLite is declared here and implemented by the
+// C shims under `win/`. Application modules stay free of raw FFI except through these wrappers.
+// Sleep and localhost port probing use Blood's own `std.sys.Clock` / `std.sys.Net` layers.
+
+extern service TrayWin {
+    fn start() = "cl_tray_start"
+    fn handoff(host: u64) = "cl_tray_handoff"
+    fn set_tip(text: std.ffi.CStr) = "cl_tray_set_tip"
+    fn stop() = "cl_tray_stop"
+    fn join() = "cl_tray_join"
+    fn poll_event() -> i32 = "cl_tray_poll_event"
+}
+
+extern service SysWin {
+    fn proxy_enabled() -> i32 = "cl_proxy_enabled"
+    fn proxy_points_to(port: u32) -> i32 = "cl_proxy_points_to"
+    fn proxy_set(on: i32, port: u32) -> i32 = "cl_proxy_set"
+    fn single_instance() -> i32 = "cl_single_instance"
+    fn process_start(exe: std.ffi.CStr, args: std.ffi.CStr, workdir: std.ffi.CStr, log: std.ffi.CStr) -> i32 = "cl_process_start"
+    fn process_running() -> i32 = "cl_process_running"
+    fn process_pid() -> i32 = "cl_process_pid"
+    fn process_stop() -> i32 = "cl_process_stop"
+    fn process_run(exe: std.ffi.CStr, args: std.ffi.CStr, workdir: std.ffi.CStr, log: std.ffi.CStr, timeout_ms: u32) -> i32 = "cl_process_run"
+    fn open_path(path: std.ffi.CStr, mode: i32) -> i32 = "cl_open_path"
+}
+
+/// Tray event codes returned by `poll_event`.
+pub const TRAY_EVENT_NONE: i32 = 0i32
+pub const TRAY_EVENT_OPEN_PANEL: i32 = -1i32
+pub const TRAY_EVENT_QUIT: i32 = -2i32
+pub const TRAY_EVENT_CORE_EXIT: i32 = -3i32
+
+/// `CStr.from_str` fails only on embedded NUL bytes; replace those defensively with "".
+priv fn safe_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_str(s) ?? std.ffi.cstr_static("")
+}
+
+pub fn tray_start() needs { TrayWin } { TrayWin.start() }
+
+pub fn tray_handoff(host: u64) needs { TrayWin } { TrayWin.handoff(host) }
+
+pub fn tray_set_tip(text: str) needs { TrayWin, std.mem.Arena } {
+    TrayWin.set_tip(safe_cstr(text))
+}
+
+pub fn tray_stop() needs { TrayWin } { TrayWin.stop() }
+pub fn tray_join() needs { TrayWin } { TrayWin.join() }
+pub fn tray_poll_event() -> i32 needs { TrayWin } { TrayWin.poll_event() }
+
+pub fn proxy_enabled() -> bool needs { SysWin } { SysWin.proxy_enabled() != 0i32 }
+
+pub fn proxy_points_to(port: u16) -> bool needs { SysWin } {
+    SysWin.proxy_points_to(port.to_u32()) != 0i32
+}
+
+pub fn proxy_set(on: bool, port: u16) -> bool needs { SysWin } {
+    let flag = if on { 1i32 } else { 0i32 }
+    SysWin.proxy_set(flag, port.to_u32()) != 0i32
+}
+
+pub fn single_instance() -> bool needs { SysWin } { SysWin.single_instance() != 0i32 }
+
+pub fn process_start(exe: str, args: str, workdir: str, log: str) -> i32 needs { SysWin, std.mem.Arena } {
+    SysWin.process_start(safe_cstr(exe), safe_cstr(args), safe_cstr(workdir), safe_cstr(log))
+}
+
+pub fn process_running() -> bool needs { SysWin } { SysWin.process_running() != 0i32 }
+pub fn process_pid() -> i32 needs { SysWin } { SysWin.process_pid() }
+pub fn process_stop() needs { SysWin } { let _ = SysWin.process_stop() }
+
+pub fn process_run(exe: str, args: str, workdir: str, log: str, timeout_ms: u64) -> i32 needs { SysWin, std.mem.Arena } {
+    let t = if timeout_ms > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { timeout_ms.to_u32() }
+    SysWin.process_run(safe_cstr(exe), safe_cstr(args), safe_cstr(workdir), safe_cstr(log), t)
+}
+
+/// True when 127.0.0.1:<port> accepts a TCP connection within 300 ms.
+pub fn port_open(port: u16) -> bool needs { std.sys.Net } {
+    let timeout: Option<std.os.Timespec> = Option.Some(std.os.Timespec { sec: 0i64, nsec: 300_000_000i64 })
+    try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Poll 127.0.0.1:<port> every 100 ms until it accepts a connection or `timeout_ms` elapses.
+pub fn port_wait(port: u16, timeout_ms: u64) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let timer = std.time.Timer.start()
+    loop {
+        if port_open(port) { return true }
+        if timer.elapsed_ms() >= timeout_ms { return false }
+        sleep_ms(100u32)
+    }
+}
+
+pub fn open_path(path: str, mode: i32) -> bool needs { SysWin, std.mem.Arena } {
+    SysWin.open_path(safe_cstr(path), mode) != 0i32
+}
+
+pub fn sleep_ms(ms: u32) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
