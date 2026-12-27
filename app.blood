@@ -126,7 +126,7 @@ pub fn App.set_groups(mut app: App, move groups: Vec<Group>) {
     app.group_name = app.groups[ix].name.clone()
 }
 
-pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin } {
+pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin, std.sys.Clock, std.sys.Fs } {
     match move ev {
         .Busy { on, text } => {
             app.busy = on
@@ -134,6 +134,7 @@ pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin } {
             if on { app.error = false }
         }
         .Status { text, error } => {
+            if error { app_log(app.dir, "status error: ${text}") }
             if app.just_enabled_proxy && !error {
                 app.status = "${text}，系统代理已开启 → 127.0.0.1:${app.settings.mixed_port}"
             } else {
@@ -158,6 +159,7 @@ pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin } {
                 // Core exited unexpectedly (or was stopped): turn off our system proxy too.
                 if app.proxy_on() {
                     let _ = proxy_set(false, app.settings.mixed_port)
+                    let _ = app_log(app.dir, "core exited, system proxy turned off")
                     if was {
                         app.status = "内核已退出，系统代理已关闭"
                         app.error = true
@@ -396,23 +398,27 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
     }
 }
 
-pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> ui.Cmds<Msg> needs { http.Client, SysWin, TrayWin, std.sys.Fs } {
+pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> ui.Cmds<Msg> needs { http.Client, SysWin, TrayWin, std.sys.Fs, std.sys.Clock } {
     match msg {
         .ToggleProxy => {
             if app.proxy_on() {
-                let _ = proxy_set(false, app.settings.mixed_port)
+                let ok = proxy_set(false, app.settings.mixed_port)
+                let _ = app_log(app.dir, "system proxy off ok=${ok}")
                 app.want_proxy = false
                 app.status = "系统代理已关闭"
                 app.error = false
             } else if app.running {
                 if proxy_set(true, app.settings.mixed_port) {
+                    let _ = app_log(app.dir, "system proxy on port=${app.settings.mixed_port}")
                     app.status = "系统代理已开启 → 127.0.0.1:${app.settings.mixed_port}"
                     app.error = false
                 } else {
+                    let _ = app_log(app.dir, "system proxy on failed port=${app.settings.mixed_port}")
                     app.status = "设置系统代理失败"
                     app.error = true
                 }
             } else {
+                let _ = app_log(app.dir, "proxy requested while core stopped, starting core first")
                 // Match the old app: start the core first, then enable the proxy once it is ready.
                 app.want_proxy = true
                 app.status = "正在启动内核…"
@@ -478,10 +484,12 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
                         let node = app.groups[gi].all[ix].clone()
                         if kind == "Selector" {
                             if select_node(app.settings, gname, node) {
+                                let _ = app_log(app.dir, "select group=${gname} -> ${node}")
                                 app.groups[gi].now = node.clone()
                                 app.status = "已切换到 ${node}"
                                 app.error = false
                             } else {
+                                let _ = app_log(app.dir, "select failed group=${gname} node=${node}")
                                 app.status = "切换节点失败"
                                 app.error = true
                             }
@@ -516,6 +524,7 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
             } else {
                 app.settings.subscription_url = url.clone()
                 save_settings(app.dir, app.settings)
+                let _ = app_log(app.dir, "subscription url saved url=${url}")
                 app.show_settings = false
                 app.status = "正在更新订阅…"
                 app.error = false

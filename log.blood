@@ -1,0 +1,23 @@
+namespace clashlite
+
+// Application log (`clashlite.log` in the data directory), kept compatible with the old C#
+// ClashLite log file: one timestamped line per event, appended and never fatal on failure.
+
+pub fn app_log_path(dir: str) -> str { path_in(dir, "clashlite.log") }
+
+fn log_stamp() -> str needs { std.sys.Clock } {
+    try {
+        let dt = std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })?
+        "${dt}"
+    } catch { std.sys.IoError { .. } => "0000-00-00T00:00:00" }
+}
+
+pub fn app_log(dir: str, msg: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let line = "${log_stamp()} ${msg}\n"
+    try {
+        let fd = std.sys.Fs.open(app_log_path(dir), std.sys.OpenHow.Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.write_all(fd, line)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}

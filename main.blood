@@ -50,7 +50,7 @@ fn run_ui(
     jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     host_cell: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.sys.Env, std.sys.Fs, std.mem.Arena } {
+) -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     r.set_quit_policy(ui.app.QuitPolicy.Explicit)
@@ -108,6 +108,7 @@ fn run_ui(
                 break
             } else if ev == TRAY_EVENT_CORE_EXIT {
                 if app.running && !app.busy {
+                    let _ = app_log(app.dir, "tray event: core process exited unexpectedly")
                     app.running = false
                     app.pid = 0i32
                     app.groups = []
@@ -135,6 +136,7 @@ fn run_ui(
         }
 
         if quit_now || app.quit {
+            let _ = app_log(app.dir, "quit requested")
             clean = true
             break
         }
@@ -240,11 +242,16 @@ fn run_cli(args: Vec<str>) -> u8 needs { http.Client, SysWin, std.sys.Net, std.s
 }
 
 fn run_gui() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.mem.Arena } {
-    if !single_instance() { return 0u8 }
+    if !single_instance() {
+        let d = data_dir()
+        let _ = app_log(d, "second instance ignored (already running)")
+        return 0u8
+    }
     tray_start()
     defer tray_join()
     let dir = data_dir()
     let settings = load_settings(dir)
+    let _ = app_log(dir, "ClashLite started pid=${process_pid()} dir=${dir} mixed=${settings.mixed_port} controller=${settings.controller_port}")
     tray_set_tip("ClashLite")
     let jobs = std.sync.Shared.new_mutex<Vec<Job>>([])
     let events = std.sync.Shared.new_mutex<Vec<WorkerEvent>>([])
@@ -266,6 +273,7 @@ fn run_gui() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.task
     std.sync.Shared.release_mutex(move jobs)
     std.sync.Shared.release_mutex(move events)
     std.sync.Shared.release_mutex(move host_cell)
+    let _ = app_log(dir, "ClashLite exited code=${code}")
     code
 }
 

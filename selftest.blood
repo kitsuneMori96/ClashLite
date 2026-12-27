@@ -55,7 +55,7 @@ fn select_roundtrip(s: Settings, dir: str, groups: Vec<Group>) -> str needs { ht
     "SKIP"
 }
 
-fn delay_probe(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
+fn delay_probe(s: Settings, dir: str, groups: Vec<Group>) -> str needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let target_ix: Option<u64> = .None
     let i: u64 = 0u64
     while i < groups.len() {
@@ -86,7 +86,7 @@ fn delay_probe(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
         nodes.push(n.clone())
         if nodes.len() >= 6u64 { break }
     }
-    let d = test_delays(s, nodes, 2000u32, 6u64)
+    let d = test_delays(s, dir, nodes, 2000u32, 6u64)
     let ok = 0i32
     let min: i32 = 2147483647i32
     for kv in d {
@@ -102,6 +102,7 @@ fn delay_probe(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
 pub fn run_selftest(port_override: Option<u16>) -> u8 needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.mem.Arena } {
     let dir = data_dir()
     let s = load_settings(dir)
+    let _ = app_log(dir, "cli --selftest start port_override=${port_override ?? 0u16}")
     let sb = ""
     let exit_code: u8 = 2u8
     let done = false
@@ -156,7 +157,7 @@ pub fn run_selftest(port_override: Option<u16>) -> u8 needs { http.Client, SysWi
             }
             let sr = select_roundtrip(s, dir, gs)
             sb.push("select_test=${sr}\n")
-            let dp = delay_probe(s, gs)
+            let dp = delay_probe(s, dir, gs)
             sb.push("delay_probe=${dp}\n")
         }
         let mixed_ready = if started { port_wait(s.mixed_port, 15_000u64) } else { false }
@@ -171,22 +172,26 @@ pub fn run_selftest(port_override: Option<u16>) -> u8 needs { http.Client, SysWi
         exit_code = if ok { 0u8 } else { 1u8 }
     }
     let _ = write_text_file(selftest_out_path(dir), sb)
+    let _ = app_log(dir, "cli --selftest done exit=${exit_code}")
     exit_code
 }
 
-pub fn run_update_sub() -> u8 needs { http.Client, SysWin, std.sys.Fs, std.sys.Env, std.mem.Arena } {
+pub fn run_update_sub() -> u8 needs { http.Client, SysWin, std.sys.Fs, std.sys.Env, std.sys.Clock, std.mem.Arena } {
     let dir = data_dir()
     let s = load_settings(dir)
+    let _ = app_log(dir, "cli --update-sub start")
     let (ok, msg) = update_subscription(s, dir)
+    let _ = app_log(dir, "cli --update-sub result ok=${ok} msg=${msg}")
     let prefix = if ok { "OK " } else { "FAIL " }
     let _ = write_text_file(cmd_out_path(dir), "${prefix}${msg}")
     if ok { 0u8 } else { 1u8 }
 }
 
-pub fn run_proxy(on: bool) -> u8 needs { SysWin, std.sys.Fs, std.sys.Env } {
+pub fn run_proxy(on: bool) -> u8 needs { SysWin, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     let dir = data_dir()
     let s = load_settings(dir)
     let ok = proxy_set(on, s.mixed_port)
+    let _ = app_log(dir, "cli --proxy-${if on { "on" } else { "off" }} ok=${ok} enable=${if proxy_enabled() { "1" } else { "0" }}")
     let out = if ok { "proxy_enable=${if proxy_enabled() { "1" } else { "0" }}" } else { "EX proxy set failed" }
     let _ = write_text_file(cmd_out_path(dir), out)
     if ok { 0u8 } else { 1u8 }

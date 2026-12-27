@@ -44,15 +44,21 @@ fn quote_arg(s: str) -> str {
     "\"${s.replace("\"", "\\\"")}\""
 }
 
-pub fn core_start(s: Settings, dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Net, std.sys.Fs, std.mem.Arena } {
+pub fn core_start(s: Settings, dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Net, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
     if process_running() { return true }
     let exe = core_exe()
-    if !file_exists(exe) { return false }
-    if !file_exists(cfg_path) { return false }
-    if port_open(s.mixed_port) { return false }
+    if !file_exists(exe) { app_log(dir, "core start failed: missing mihomo.exe at ${exe}"); return false }
+    if !file_exists(cfg_path) { app_log(dir, "core start failed: missing config ${cfg_path}"); return false }
+    if port_open(s.mixed_port) { app_log(dir, "core start failed: mixed port ${s.mixed_port} already in use"); return false }
     let args = "-d ${quote_arg(dir)} -f ${quote_arg(cfg_path)}"
     let pid = process_start(ProcessSpec { exe, args, workdir: exe_dir(), log: core_log_path(dir) })
-    pid > 0i32
+    if pid > 0i32 {
+        let _ = app_log(dir, "core started pid=${pid} port=${s.mixed_port} controller=${s.controller_port}")
+        true
+    } else {
+        let _ = app_log(dir, "core start failed: process_start returned ${pid}")
+        false
+    }
 }
 
 pub fn core_stop() needs { SysWin } {
@@ -72,39 +78,45 @@ pub fn ensure_config(s: Settings, dir: str) -> bool needs { std.sys.Fs } {
 }
 
 /// Validate `mihomo -t` on a config file.
-pub fn validate_config(dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Fs, std.mem.Arena } {
+pub fn validate_config(dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
     let exe = core_exe()
-    if !file_exists(exe) { return false }
+    if !file_exists(exe) { app_log(dir, "config validate failed: missing mihomo.exe"); return false }
     let args = "-t -d ${quote_arg(dir)} -f ${quote_arg(cfg_path)}"
     let rc = process_run(ProcessSpec { exe, args, workdir: exe_dir(), log: path_in(dir, "validate.log") }, VALIDATE_TIMEOUT_MS)
+    if rc != 0i32 { app_log(dir, "config validate failed rc=${rc} file=${cfg_path} (see validate.log)") }
     rc == 0i32
 }
 
 /// Download the subscription, validate it and atomically replace the profile and config.
 /// Returns `(ok, message)`.
-pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Client, SysWin, std.sys.Fs, std.mem.Arena } {
+pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Client, SysWin, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
+    let _ = app_log(dir, "subscription download start url=${s.subscription_url}")
     let raw = match download_subscription(s) {
         .Some(v) => v
-        .None => return (false, "订阅下载失败")
+        .None => { app_log(dir, "subscription download failed url=${s.subscription_url}"); return (false, "订阅下载失败") }
     }
+    let _ = app_log(dir, "subscription downloaded bytes=${raw.len()}")
     if !std.text.ascii_lower_str(raw).contains("proxies:") {
+        let _ = app_log(dir, "subscription invalid: missing proxies section")
         return (false, "订阅内容无效（缺少 proxies 段）")
     }
     let cfg = rebuild_config(raw, s)
     let tmp = "${config_path(dir)}.new"
-    if !write_text_file(tmp, cfg) { return (false, "写入临时配置失败") }
+    if !write_text_file(tmp, cfg) { app_log(dir, "subscription failed: cannot write ${tmp}"); return (false, "写入临时配置失败") }
     if !validate_config(dir, tmp) {
         let _ = remove_file(tmp)
+        let _ = app_log(dir, "subscription rejected: config validate failed")
         return (false, "配置校验失败，未替换")
     }
     let prof = profile_path(dir)
     let dst = config_path(dir)
     if !write_text_file(prof, raw) {
         let _ = remove_file(tmp)
+        let _ = app_log(dir, "subscription failed: cannot write ${prof}")
         return (false, "写入 profile.yaml 失败")
     }
     if file_exists(dst) { let _ = copy_file(dst, "${dst}.bak") }
-    if !file_exists(tmp) { return (false, "临时配置丢失") }
+    if !file_exists(tmp) { app_log(dir, "subscription failed: temp config missing"); return (false, "临时配置丢失") }
     // Move the validated file into place (fall back to copy + remove).
     let moved = try { std.sys.Fs.rename(tmp, dst)?; true } catch { std.sys.IoError { .. } => false }
     if !moved {
@@ -112,6 +124,7 @@ pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Cl
         let _ = remove_file(tmp)
     }
     let size = try { std.sys.Fs.stat(dst)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    let _ = app_log(dir, "subscription updated config_bytes=${size} config=${dst}")
     (true, "订阅已更新（${size} 字节）")
 }
 
@@ -119,6 +132,7 @@ pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Cl
 /// Returns the group list when ready.
 pub fn start_core_ready(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
     if !ensure_config(s, dir) {
+        let _ = app_log(dir, "core start aborted: no config and no cached profile")
         return (false, [], "缺少配置且没有缓存订阅")
     }
     if process_running() {
@@ -136,14 +150,17 @@ pub fn start_core_ready(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs 
         } else {
             "内核启动失败"
         }
+        let _ = app_log(dir, "core start failed: ${msg}")
         return (false, [], msg)
     }
     if !port_wait(s.controller_port, CORE_READY_TIMEOUT_MS) {
+        let _ = app_log(dir, "core start failed: controller port ${s.controller_port} not ready within ${CORE_READY_TIMEOUT_MS}ms")
         core_stop()
         return (false, [], "控制器未在 30 秒内就绪")
     }
     let _ = port_wait(s.mixed_port, MIXED_READY_TIMEOUT_MS)
     let groups = fetch_groups(s, dir) ?? []
+    let _ = app_log(dir, "core ready groups=${groups.len()} version=${controller_version(s) ?? "?"}")
     (true, groups, "内核已启动")
 }
 
@@ -162,6 +179,7 @@ pub fn boot_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.
 
 /// Restart the core and wait for the controller.
 pub fn restart_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    let _ = app_log(dir, "core restart requested")
     core_stop()
     let _ = port_wait(s.mixed_port, 3000u64)
     start_core_ready(s, dir)
@@ -172,8 +190,10 @@ pub fn reload_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { htt
     if !process_running() { return start_core_ready(s, dir) }
     if reload_config(s, config_path(dir)) {
         let groups = fetch_groups(s, dir) ?? []
+        let _ = app_log(dir, "core hot reload ok groups=${groups.len()}")
         return (true, groups, "配置已热重载")
     }
+    let _ = app_log(dir, "core hot reload failed, restarting core")
     restart_core(s, dir)
 }
 

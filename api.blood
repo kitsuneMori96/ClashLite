@@ -174,14 +174,15 @@ pub fn reload_config(s: Settings, path: str) -> bool needs { http.Client } {
     api_put_json(s, "/configs?force=true", body)
 }
 
-fn response_text(r: std.Result<http.ClientResponse, http.ClientError>) -> Option<str> {
+fn response_parts(r: std.Result<http.ClientResponse, http.ClientError>) -> (i32, Option<str>) {
     match r {
         .Ok { value } => {
-            if !value.is_ok() { return Option.None }
-            let t = try { value.text()? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
-            Option.Some(t)
+            let status = value.status.to_i32()
+            if !value.is_ok() { return (status, Option.None) }
+            let t = try { value.text()? } catch { http.ClientError.Request { .. } => return (status, Option.None), http.ClientError.Response { .. } => return (status, Option.None) }
+            (status, Option.Some(t))
         }
-        .Err { .. } => Option.None
+        .Err { .. } => (-1i32, Option.None)
     }
 }
 
@@ -193,9 +194,11 @@ fn delay_from_body(body: str) -> i32 {
 }
 
 /// Measure delays for many nodes at once (bounded in-flight) and return `(node, ms)` in input order.
-pub fn test_delays(s: Settings, nodes: Vec<str>, timeout_ms: u32, max_in_flight: u64) -> Vec<(str, i32)> needs { http.Client } {
+pub fn test_delays(s: Settings, dir: str, nodes: Vec<str>, timeout_ms: u32, max_in_flight: u64) -> Vec<(str, i32)> needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let out = Vec.new<(str, i32)>()
     if nodes.is_empty() { return out }
+    let batch = if max_in_flight == 0u64 { 1u64 } else { max_in_flight }
+    let started_ns = std.time.wall_ns()
     let reqs = Vec.new<http.ClientRequest>()
     for n in nodes {
         let path = "/proxies/${url_encode(n)}/delay?timeout=${timeout_ms}&url=${url_encode(DELAY_TEST_URL)}"
@@ -203,18 +206,37 @@ pub fn test_delays(s: Settings, nodes: Vec<str>, timeout_ms: u32, max_in_flight:
         let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => continue, http.InvalidHeader.BadNameByte { .. } => continue, http.InvalidHeader.BadValueByte { .. } => continue, http.InvalidHeader.EmptyBearerToken => continue }
         reqs.push(move req)
     }
-    if reqs.is_empty() { return out }
-    let batch = if max_in_flight == 0u64 { 1u64 } else { max_in_flight }
-    let results = http.Client.execute_all(reqs, batch)
-    let i: u64 = 0u64
-    while i < nodes.len() && i < results.len() {
-        let ms = match response_text(results[i]) {
-            .Some(body) => delay_from_body(body)
-            .None => -1i32
+    let detail = ""
+    let ok_count = 0i32
+    let fail_count = 0i32
+    if !reqs.is_empty() {
+        let results = http.Client.execute_all(reqs, batch)
+        let i: u64 = 0u64
+        while i < nodes.len() && i < results.len() {
+            let (status, body) = response_parts(results[i])
+            let ms = match body {
+                .Some(b) => delay_from_body(b)
+                .None => -1i32
+            }
+            if ms >= 0i32 {
+                ok_count += 1i32
+                if detail.len() < 2000u64 { detail.push(" ${nodes[i].clone()}=${ms}ms") }
+            } else {
+                fail_count += 1i32
+                if detail.len() < 2000u64 {
+                    if status > 0i32 {
+                        detail.push(" ${nodes[i].clone()}=http${status}")
+                    } else {
+                        detail.push(" ${nodes[i].clone()}=noresponse")
+                    }
+                }
+            }
+            out.push((nodes[i].clone(), ms))
+            i += 1u64
         }
-        out.push((nodes[i].clone(), ms))
-        i += 1u64
     }
+    let elapsed_ms = (std.time.wall_ns() - started_ns) / 1_000_000i64
+    let _ = app_log(dir, "delay_test nodes=${nodes.len()} requests=${out.len()} timeout=${timeout_ms} batch=${batch} ok=${ok_count} fail=${fail_count} elapsed=${elapsed_ms}ms${detail}")
     out
 }
 
