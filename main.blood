@@ -79,6 +79,7 @@ fn run_ui(
         let h = r.window_handle(Win {})
         if h != 0u64 && host != h {
             host = h
+            app.host = h
             TrayWin.handoff(h)
             if !panel_touch_attach(h) { let _ = app_log(app.dir, "touch attach failed for host ${h}") }
             let _ = std.sync.Shared.with_mutex(host_cell, |mut v: u64| -> () { v = h })
@@ -96,15 +97,8 @@ fn run_ui(
             let ev = tray_poll_event()
             if ev == TRAY_EVENT_NONE { break }
             changed = true
-            if ev == TRAY_EVENT_OPEN_PANEL {
-                app.shown = !app.shown
-                placed = false
-                if app.shown {
-                    app.status = if app.running { "内核运行中" } else { "内核未运行" }
-                    app.error = false
-                }
-            } else if ev == TRAY_EVENT_SHOW_PANEL {
-                // Clicking the exe again (or the hotkey) always shows and focuses the window.
+            if ev == TRAY_EVENT_OPEN_PANEL || ev == TRAY_EVENT_SHOW_PANEL {
+                // Hotkey and repeat exe launch always restore and focus the taskbar window.
                 app.shown = true
                 placed = false
                 if !app.running { app.status = "内核未运行" }

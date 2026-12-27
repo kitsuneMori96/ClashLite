@@ -345,6 +345,15 @@ int32_t cl_panel_visible(uint64_t host) {
     return (hwnd != NULL && IsWindowVisible(hwnd)) ? 1 : 0;
 }
 
+// Collapse the app to a taskbar button (never hide it with no tray icon to restore it).
+int32_t cl_panel_minimize(uint64_t host) {
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (hwnd == NULL || !IsWindow(hwnd)) return 0;
+    if (!IsWindowVisible(hwnd)) ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_MINIMIZE);
+    return 1;
+}
+
 // ---------------------------------------------------------------------------------------------
 // Touch adaptation: the Blood UI shell only consumes mouse/wheel messages, while Windows turns
 // finger input into promoted mouse messages (no wheel). Subclass the panel window so a vertical

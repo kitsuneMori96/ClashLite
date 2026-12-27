@@ -44,6 +44,7 @@ pub struct App {
     pub status: str = "正在初始化…"
     pub error: bool = false
     pub shown: bool = false
+    pub host: u64 = 0u64
     pub booted: bool = false
     pub want_proxy: bool = false
     pub just_enabled_proxy: bool = false
@@ -503,7 +504,10 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
                 .None => {}
             }
         }
-        .HidePanel => app.shown = false
+        .HidePanel => {
+            // Minimise to the taskbar; hiding would make the taskbar-only app unreachable.
+            if !panel_minimize(app.host) { app.shown = false }
+        }
         .OpenSettings => {
             app.show_settings = true
             app.sub_url_edit = app.settings.subscription_url.clone()
