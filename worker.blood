@@ -1,0 +1,146 @@
+namespace clashlite
+
+// Background worker: owns all blocking work (process start/stop, subscription download and
+// delay tests) on a single Blood task. The UI thread never blocks on network or process waits;
+// the worker posts events back through a shared queue and wakes the UI host.
+
+pub enum Job {
+    Boot
+    Refresh
+    Start
+    Stop
+    Restart
+    UpdateSub
+    TestDelays { nodes: Vec<str> }
+    Shutdown
+}
+
+pub enum WorkerEvent {
+    Busy { on: bool, text: str }
+    Status { text: str, error: bool }
+    Core { running: bool, pid: i32, message: str }
+    Groups { groups: Vec<Group> }
+    Delays { items: Vec<(str, i32)> }
+}
+
+struct Bus {
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>
+    host: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+fn bus_post(b: Bus, move ev: WorkerEvent) needs { TrayWin } {
+    std.sync.Shared.with_mutex(b.events, |mut v: Vec<WorkerEvent>| -> () { v.push(move ev) })
+    let h = std.sync.Shared.with_mutex(b.host, |mut v: u64| -> u64 { v })
+    if h != 0u64 {
+        let _ = TrayWin.wake(h)
+    }
+}
+
+pub fn enqueue_job(jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, move job: Job) {
+    std.sync.Shared.with_mutex(jobs, |mut v: Vec<Job>| -> () { v.push(move job) })
+}
+
+fn worker_main(s: Settings, dir: str, move b: Bus) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena, TrayWin } {
+    defer std.sync.Shared.release_mutex(move b.jobs)
+    defer std.sync.Shared.release_mutex(move b.events)
+    defer std.sync.Shared.release_mutex(move b.host)
+    let running = true
+    while running {
+        let got: Option<Job> = std.sync.Shared.with_mutex(b.jobs, |mut v: Vec<Job>| -> Option<Job> {
+            try { Option.Some(v.pop()?) } catch { std.NotFound { .. } => Option.None }
+        })
+        match got {
+            .Some(job) => {
+                match move job {
+                    .Boot => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在启动内核…" })
+                        let (ok, groups, msg) = boot_core(s, dir)
+                        let r = process_running()
+                        let pid = process_pid()
+                        bus_post(b, WorkerEvent.Groups { groups })
+                        bus_post(b, WorkerEvent.Core { running: r, pid, message: msg.clone() })
+                        bus_post(b, WorkerEvent.Status { text: msg, error: !ok })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .Refresh => {
+                        if process_running() {
+                            match fetch_groups(s) {
+                                .Some(groups) => bus_post(b, WorkerEvent.Groups { groups })
+                                .None => {}
+                            }
+                        }
+                    }
+                    .Start => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在启动内核…" })
+                        let (ok, groups, msg) = start_core_ready(s, dir)
+                        let r = process_running()
+                        let pid = process_pid()
+                        bus_post(b, WorkerEvent.Groups { groups })
+                        bus_post(b, WorkerEvent.Core { running: r, pid, message: msg.clone() })
+                        bus_post(b, WorkerEvent.Status { text: msg, error: !ok })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .Stop => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在停止内核…" })
+                        let had_proxy = proxy_enabled() && proxy_points_to(s.mixed_port)
+                        core_stop()
+                        if had_proxy {
+                            let _ = proxy_set(false, s.mixed_port)
+                        }
+                        let msg = if had_proxy { "内核已停止，系统代理已关闭" } else { "内核已停止" }
+                        bus_post(b, WorkerEvent.Groups { groups: [] })
+                        bus_post(b, WorkerEvent.Core { running: false, pid: 0i32, message: msg.clone() })
+                        bus_post(b, WorkerEvent.Status { text: msg, error: false })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .Restart => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在重启内核…" })
+                        let (ok, groups, msg) = restart_core(s, dir)
+                        let r = process_running()
+                        let pid = process_pid()
+                        bus_post(b, WorkerEvent.Groups { groups })
+                        bus_post(b, WorkerEvent.Core { running: r, pid, message: msg.clone() })
+                        bus_post(b, WorkerEvent.Status { text: msg, error: !ok })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .UpdateSub => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在更新订阅…" })
+                        let (ok, groups, msg) = update_and_reload(s, dir)
+                        let r = process_running()
+                        let pid = process_pid()
+                        if groups.len() > 0u64 {
+                            bus_post(b, WorkerEvent.Groups { groups })
+                        }
+                        bus_post(b, WorkerEvent.Core { running: r, pid, message: msg.clone() })
+                        bus_post(b, WorkerEvent.Status { text: msg, error: !ok })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .TestDelays { nodes } => {
+                        bus_post(b, WorkerEvent.Busy { on: true, text: "正在测速…" })
+                        let items = test_delays(s, nodes, DELAY_TIMEOUT_MS, 6u64)
+                        bus_post(b, WorkerEvent.Delays { items })
+                        bus_post(b, WorkerEvent.Busy { on: false, text: "" })
+                    }
+                    .Shutdown => {
+                        // Exit semantics match the old app: stop the core and turn off our proxy.
+                        core_stop()
+                        if proxy_enabled() && proxy_points_to(s.mixed_port) {
+                            let _ = proxy_set(false, s.mixed_port)
+                        }
+                        running = false
+                    }
+                }
+            }
+            .None => {
+                // The worker only owns blocking jobs; sleep briefly instead of spinning so idle
+                // CPU stays near zero (a sticky WaitFlag would keep returning immediately).
+                sleep_ms(50u32)
+            }
+        }
+    }
+}
+
+
+
+

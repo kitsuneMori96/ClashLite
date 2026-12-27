@@ -1,0 +1,36 @@
+namespace clashlite
+
+test "parse groups filters types sorts and extracts now/all" {
+    let json = "{\"proxies\":{\"Z\":{\"type\":\"Selector\",\"now\":\"b\",\"all\":[\"a\",\"b\"]},\"DIRECT\":{\"type\":\"Direct\"},\"A\":{\"type\":\"URLTest\",\"now\":\"x\",\"all\":[\"x\"]},\"GLOBAL\":{\"type\":\"Selector\",\"now\":\"Z\",\"all\":[\"Z\",\"A\"]}}}"
+    let groups = parse_groups(json)
+    assert groups.len() == 3u64
+    assert groups[0u64].name == "A"
+    assert groups[0u64].kind == "URLTest"
+    assert groups[0u64].now == "x"
+    assert groups[0u64].all.len() == 1u64
+    assert groups[1u64].name == "GLOBAL"
+    assert groups[2u64].name == "Z"
+    assert groups[2u64].all[1u64] == "b"
+}
+
+test "primary group prefers selector containing the CJK word" {
+    let g0 = Group { name: "GLOBAL", kind: "Selector", now: "", all: ["a", "b"] }
+    let g1 = Group { name: "Auto", kind: "URLTest", now: "a", all: ["a"] }
+    let g2 = Group { name: "节点选择", kind: "Selector", now: "a", all: ["a", "b"] }
+    let g3 = Group { name: "Fallback", kind: "Selector", now: "a", all: ["a", "b"] }
+    let groups = Vec.new<Group>()
+    groups.push(g0)
+    groups.push(g1)
+    groups.push(g2)
+    groups.push(g3)
+    assert primary_group(groups) == Option.Some(2u64)
+    let only = Vec.new<Group>()
+    only.push(Group { name: "A", kind: "Selector", now: "", all: ["a"] })
+    only.push(Group { name: "B", kind: "Selector", now: "", all: ["a", "b"] })
+    assert primary_group(only) == Option.Some(1u64)
+}
+
+test "url_encode handles spaces and CJK" {
+    assert url_encode("a b") == "a%20b"
+    assert url_encode("选择") == "%E9%80%89%E6%8B%A9"
+}

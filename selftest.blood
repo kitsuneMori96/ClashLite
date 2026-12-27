@@ -1,0 +1,197 @@
+namespace clashlite
+
+// CLI helpers: --selftest [port], --update-sub and --proxy-on/--proxy-off. These run without the
+// UI and mirror the original C# command outputs (`selftest.txt`, `cmd_out.txt`).
+
+fn parse_http_status(head: str) -> i32 {
+    let sp = try { head.find(" ")? } catch { std.NotFound { .. } => return -1i32 }
+    if sp + 3u64 >= head.len() { return -1i32 }
+    let a = head.byte(sp + 1u64)
+    let b = head.byte(sp + 2u64)
+    let c = head.byte(sp + 3u64)
+    if a < 48u8 || a > 57u8 || b < 48u8 || b > 57u8 || c < 48u8 || c > 57u8 { return -1i32 }
+    ((a - 48u8).to_i32() * 100i32) + ((b - 48u8).to_i32() * 10i32) + (c - 48u8).to_i32()
+}
+
+/// Plain HTTP request through the local mixed port; returns the HTTP status or a negative code.
+fn proxy_http_status(port: u16) -> i32 needs { std.sys.Net } {
+    let timeout: Option<std.os.Timespec> = Option.Some(std.os.Timespec { sec: 5i64, nsec: 0i64 })
+    let fd = try { std.sys.Net.connect(std.sys.SocketAddr.localhost(port), timeout)? } catch { std.sys.IoError { .. } => return -2i32 }
+    defer std.sys.Net.close_quiet(move fd)
+    let req = "GET http://www.gstatic.com/generate_204 HTTP/1.1\r\nHost: www.gstatic.com\r\nUser-Agent: ClashLite/1.0\r\nConnection: close\r\n\r\n"
+    let sent = try { let _ = std.sys.Net.send(fd, std.bytes.of_str(req))?; true } catch { std.sys.IoError { .. } => false }
+    if !sent { return -1i32 }
+    let buf = std.bytes.Bytes.new()
+    let rounds: u64 = 0u64
+    while rounds < 16u64 {
+        let n = try { std.sys.Net.recv(fd, mut buf)? } catch { std.sys.IoError { .. } => return -1i32 }
+        if n == 0u64 { break }
+        if buf.len() >= 12u64 { break }
+        rounds += 1u64
+    }
+    let text = std.text.from_utf8_slice(buf.view_of()) ?? ""
+    if text.len() == 0u64 { return -1i32 }
+    parse_http_status(text)
+}
+
+fn select_roundtrip(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
+    for g in groups {
+        if g.kind != "Selector" || g.name == "GLOBAL" || g.all.len() < 2u64 || g.now.len() == 0u64 { continue }
+        let target = ""
+        let found = for n in g.all {
+            if n != g.now { target = n.clone(); break true }
+        } else { false }
+        if !found { continue }
+        let _ = select_node(s, g.name, target)
+        let now = ""
+        let after = fetch_groups(s) ?? []
+        for g2 in after {
+            if g2.name == g.name { now = g2.now.clone() }
+        }
+        let _ = select_node(s, g.name, g.now)
+        let ok = if now == target { "OK" } else { "FAIL" }
+        return "${ok} group=${g.name} from=${g.now} to=${target}"
+    }
+    "SKIP"
+}
+
+fn delay_probe(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
+    let target_ix: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if groups[i].kind == "Selector" && groups[i].name.contains("选择") && groups[i].all.len() > 1u64 {
+            target_ix = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if target_ix is .None {
+        let j: u64 = 0u64
+        while j < groups.len() {
+            if groups[j].kind == "Selector" && groups[j].name != "GLOBAL" && groups[j].all.len() > 1u64 {
+                target_ix = .Some(j)
+                break
+            }
+            j += 1u64
+        }
+    }
+    let ix = match target_ix {
+        .Some(v) => v
+        .None => return "SKIP"
+    }
+    let g = groups[ix]
+    let nodes = Vec.new<str>()
+    for n in g.all {
+        if n == "DIRECT" || n == "REJECT" || n == "PASS" { continue }
+        nodes.push(n.clone())
+        if nodes.len() >= 6u64 { break }
+    }
+    let d = test_delays(s, nodes, 2000u32, 6u64)
+    let ok = 0i32
+    let min: i32 = 2147483647i32
+    for kv in d {
+        if kv.1 >= 0i32 {
+            ok += 1i32
+            if kv.1 < min { min = kv.1 }
+        }
+    }
+    let suffix = if ok > 0i32 { " min=${min}ms" } else { "" }
+    "group=${g.name} tested=${nodes.len()} ok=${ok}${suffix}"
+}
+
+pub fn run_selftest(port_override: Option<u16>) -> u8 needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.mem.Arena } {
+    let dir = data_dir()
+    let s = load_settings(dir)
+    let sb = ""
+    let exit_code: u8 = 2u8
+    let done = false
+    let override_port = false
+    if port_override is .Some(p) {
+        if p > 0u16 {
+            override_port = true
+            s.mixed_port = p
+        }
+    }
+    sb.push("mixed_port=${s.mixed_port}\n")
+    // Download the profile when missing; any failure below still writes selftest.txt.
+    if !file_exists(profile_path(dir)) {
+        match download_subscription(s) {
+            .Some(raw) => {
+                if !write_text_file(profile_path(dir), raw) {
+                    sb.push("sub_downloaded=0\n")
+                } else {
+                    sb.push("sub_downloaded=1\n")
+                }
+            }
+            .None => {
+                sb.push("EX subscription download failed\n")
+                done = true
+            }
+        }
+    } else {
+        sb.push("sub_cached=1\n")
+    }
+    if !done {
+        let cfg_path = if override_port {
+            let cfg = rebuild_config(read_text_file(profile_path(dir)) ?? "", s)
+            let p = path_in(dir, "config.selftest.yaml")
+            let _ = write_text_file(p, cfg)
+            p
+        } else {
+            let _ = ensure_config(s, dir)
+            config_path(dir)
+        }
+        let started = core_start(s, dir, cfg_path)
+        sb.push("core_start=${started}\n")
+        let ready = if started { port_wait(s.controller_port, CORE_READY_TIMEOUT_MS) } else { false }
+        sb.push("controller_ready=${ready}\n")
+        if ready {
+            let v = controller_version(s) ?? ""
+            let vt = if v.len() > 200u64 { v[0u64..200u64].clone() } else { v }
+            sb.push("version=${vt}\n")
+            let gs = fetch_groups(s) ?? []
+            sb.push("groups=${gs.len()}\n")
+            if gs.len() > 0u64 {
+                sb.push("first_group=${gs[0u64].name} now=${gs[0u64].now}\n")
+            }
+            let sr = select_roundtrip(s, gs)
+            sb.push("select_test=${sr}\n")
+            let dp = delay_probe(s, gs)
+            sb.push("delay_probe=${dp}\n")
+        }
+        let mixed_ready = if started { port_wait(s.mixed_port, 15_000u64) } else { false }
+        sb.push("mixed_port_ready=${mixed_ready}\n")
+        let code = if mixed_ready { proxy_http_status(s.mixed_port) } else { -1i32 }
+        sb.push("proxy_http=${code}\n")
+        core_stop()
+        let stopped = if process_running() { 0i32 } else { 1i32 }
+        sb.push("core_stop=${stopped}\n")
+        let ok = ready && code == 204i32
+        if ok { sb.push("SELFTEST_OK\n") } else { sb.push("SELFTEST_FAIL\n") }
+        exit_code = if ok { 0u8 } else { 1u8 }
+    }
+    let _ = write_text_file(selftest_out_path(dir), sb)
+    exit_code
+}
+
+pub fn run_update_sub() -> u8 needs { http.Client, SysWin, std.sys.Fs, std.sys.Env, std.mem.Arena } {
+    let dir = data_dir()
+    let s = load_settings(dir)
+    let (ok, msg) = update_subscription(s, dir)
+    let prefix = if ok { "OK " } else { "FAIL " }
+    let _ = write_text_file(cmd_out_path(dir), "${prefix}${msg}")
+    if ok { 0u8 } else { 1u8 }
+}
+
+pub fn run_proxy(on: bool) -> u8 needs { SysWin, std.sys.Fs, std.sys.Env } {
+    let dir = data_dir()
+    let s = load_settings(dir)
+    let ok = proxy_set(on, s.mixed_port)
+    let out = if ok { "proxy_enable=${if proxy_enabled() { "1" } else { "0" }}" } else { "EX proxy set failed" }
+    let _ = write_text_file(cmd_out_path(dir), out)
+    if ok { 0u8 } else { 1u8 }
+}
+
+
+
+

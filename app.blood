@@ -1,0 +1,470 @@
+namespace clashlite
+
+// Touch-first control panel state and view. The panel is a bottom-right floating window that
+// stays hidden most of the time; while hidden it renders nothing and the UI loop only wakes for
+// tray/worker events (with a slow idle timeout).
+
+pub const PANEL_W: f32 = 440.0
+pub const PANEL_H: f32 = 660.0
+pub const MAX_GROUP_BUTTONS: u64 = 3u64
+pub const MAX_TEST_NODES: u64 = 24u64
+
+@derive(Copy, Eq, Show)
+pub enum Msg {
+    ToggleProxy
+    ToggleCore
+    RestartCore
+    UpdateSub
+    TestDelays
+    Refresh
+    SelectGroup { ix: u64 }
+    SelectNode { ix: u64 }
+    GroupPagePrev
+    GroupPageNext
+    HidePanel
+    Quit
+}
+
+pub struct App {
+    pub settings: Settings
+    pub dir: str
+    pub groups: Vec<Group>
+    pub group_ix: u64 = 0u64
+    pub group_page: u64 = 0u64
+    pub group_name: str = ""
+    pub delays: Vec<(str, i32)> = []
+    pub running: bool = false
+    pub pid: i32 = 0i32
+    pub busy: bool = false
+    pub busy_text: str = ""
+    pub status: str = "正在初始化…"
+    pub error: bool = false
+    pub shown: bool = false
+    pub booted: bool = false
+    pub want_proxy: bool = false
+    pub just_enabled_proxy: bool = false
+    pub quit: bool = false
+}
+
+pub fn app_new(settings: Settings, dir: str) -> App {
+    App { settings: clone_settings(settings), dir: dir.clone(), groups: [] }
+}
+
+/// True only when the Windows system proxy is enabled AND points at our mixed port.
+pub fn App.proxy_on(app: App) -> bool needs { SysWin } {
+    proxy_enabled() && proxy_points_to(app.settings.mixed_port)
+}
+
+pub fn App.group_pages(app: App) -> u64 {
+    if app.groups.is_empty() { return 0u64 }
+    (app.groups.len() + MAX_GROUP_BUTTONS - 1u64) / MAX_GROUP_BUTTONS
+}
+
+pub fn tray_tip(app: App) -> str {
+    if !app.running { return "ClashLite · 已停止" }
+    match app.current_group() {
+        .Some(g) => {
+            if g.now.len() > 0u64 {
+                let short = if g.now.len() > 24u64 { g.now[0u64..24u64].clone() } else { g.now.clone() }
+                "ClashLite · ${short}"
+            } else {
+                "ClashLite · 运行中 :${app.settings.mixed_port}"
+            }
+        }
+        .None => "ClashLite · 运行中 :${app.settings.mixed_port}"
+    }
+}
+
+pub fn App.selected_group_index(app: App) -> Option<u64> {
+    if app.groups.is_empty() { return .None }
+    if app.group_ix < app.groups.len() { return .Some(app.group_ix) }
+    Option.Some(0u64)
+}
+
+pub fn App.current_group(app: App) -> Option<Group> {
+    match app.selected_group_index() {
+        .Some(ix) => Option.Some(clone_group(app.groups[ix]))
+        .None => Option.None
+    }
+}
+
+pub fn App.set_groups(mut app: App, move groups: Vec<Group>) {
+    app.groups = groups
+    app.delays = []
+    if app.groups.is_empty() {
+        app.group_ix = 0u64
+        app.group_page = 0u64
+        app.group_name = ""
+        return
+    }
+    let found: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < app.groups.len() {
+        if app.group_name.len() > 0u64 && app.groups[i].name == app.group_name {
+            found = .Some(i)
+            break
+        }
+        i += 1u64
+    }
+    if found is .None {
+        found = primary_group(app.groups)
+    }
+    let ix = found ?? 0u64
+    app.group_ix = ix
+    app.group_page = ix / MAX_GROUP_BUTTONS
+    app.group_name = app.groups[ix].name.clone()
+}
+
+pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin } {
+    match move ev {
+        .Busy { on, text } => {
+            app.busy = on
+            app.busy_text = text
+            if on { app.error = false }
+        }
+        .Status { text, error } => {
+            if app.just_enabled_proxy && !error {
+                app.status = "${text}，系统代理已开启 → 127.0.0.1:${app.settings.mixed_port}"
+            } else {
+                app.status = text
+            }
+            app.just_enabled_proxy = false
+            app.error = error
+        }
+        .Core { running, pid, message } => {
+            let was = app.running
+            app.running = running
+            app.pid = pid
+            if message.len() > 0u64 { app.status = message }
+            if !running {
+                app.groups = []
+                app.delays = []
+                app.group_name = ""
+                app.group_ix = 0u64
+                app.group_page = 0u64
+                app.want_proxy = false
+                app.just_enabled_proxy = false
+                // Core exited unexpectedly (or was stopped): turn off our system proxy too.
+                if app.proxy_on() {
+                    let _ = proxy_set(false, app.settings.mixed_port)
+                    if was {
+                        app.status = "内核已退出，系统代理已关闭"
+                        app.error = true
+                    }
+                }
+            } else if app.want_proxy {
+                app.want_proxy = false
+                if proxy_set(true, app.settings.mixed_port) {
+                    app.just_enabled_proxy = true
+                } else {
+                    app.status = "无法开启系统代理"
+                    app.error = true
+                }
+            }
+        }
+        .Groups { groups } => app.set_groups(move groups)
+        .Delays { items } => {
+            app.delays = []
+            for it in items { app.delays.push((it.0.clone(), it.1)) }
+        }
+    }
+}
+
+fn delay_for(delays: Vec<(str, i32)>, node: str) -> Option<i32> {
+    for kv in delays {
+        if kv.0 == node { return Option.Some(kv.1) }
+    }
+    Option.None
+}
+
+fn delay_suffix(delays: Vec<(str, i32)>, node: str) -> str {
+    match delay_for(delays, node) {
+        .Some(ms) => {
+            if ms < 0i32 { "   · 超时" } else { "   · ${ms}ms" }
+        }
+        .None => ""
+    }
+}
+
+// --- View -----------------------------------------------------------------------------------
+
+fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
+    let bg = ui.Color.from_rgb(0x0f1117u32, 1.0)
+    let card = ui.Color.from_rgb(0x1a1d26u32, 1.0)
+    let card_hi = ui.Color.from_rgb(0x232838u32, 1.0)
+    let accent = ui.Color.from_rgb(0x3b82f6u32, 1.0)
+    let accent_soft = ui.Color.from_rgb(0x1e3a5fu32, 1.0)
+    let good = ui.Color.from_rgb(0x22c55eu32, 1.0)
+    let bad = ui.Color.from_rgb(0xef4444u32, 1.0)
+    let warn = ui.Color.from_rgb(0xf59e0bu32, 1.0)
+    let text = ui.Color.from_rgb(0xf4f4f5u32, 1.0)
+    let muted = ui.Color.from_rgb(0x9ca3afu32, 1.0)
+
+    let root_style = v.style(ui.Style { bg: .Some(bg), pad: ui.Insets.all(18.0) })
+    let title_style = v.style(ui.Style { font: ui.Font.sized(22.0, ui.FACE_BOLD), color: .Some(text) })
+    let sub_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(muted) })
+    let btn_style = v.style(ui.Style {
+        bg: .Some(card), radius: 12.0, pad: ui.Insets.xy(14.0, 10.0),
+        font: ui.Font.sized(16.0, ui.FACE_MEDIUM), color: .Some(text),
+        hover_bg: .Some(card_hi), pressed_bg: .Some(card_hi)
+    })
+    let btn_small = v.style(ui.Style {
+        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0),
+        font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(text),
+        hover_bg: .Some(card_hi), pressed_bg: .Some(card_hi)
+    })
+    let btn_accent = v.style(ui.Style {
+        bg: .Some(accent), radius: 12.0, pad: ui.Insets.xy(14.0, 10.0),
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+    })
+    let btn_good_soft = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14361fu32, 1.0)), radius: 12.0, pad: ui.Insets.xy(14.0, 10.0),
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(good)
+    })
+    let btn_bad_soft = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3a1620u32, 1.0)), radius: 12.0, pad: ui.Insets.xy(14.0, 10.0),
+        font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(bad)
+    })
+    let node_style = v.style(ui.Style {
+        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0),
+        font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(text),
+        hover_bg: .Some(card_hi), pressed_bg: .Some(card_hi)
+    })
+    let node_sel = v.style(ui.Style {
+        bg: .Some(accent_soft), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0),
+        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xbfdbfeu32, 1.0)),
+        hover_bg: .Some(accent_soft), pressed_bg: .Some(accent_soft)
+    })
+    let group_sel = v.style(ui.Style {
+        bg: .Some(accent), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xffffffu32, 1.0))
+    })
+    let pill_ok = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x14361fu32, 1.0)), radius: 14.0, pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(good)
+    })
+    let pill_off = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3a1620u32, 1.0)), radius: 14.0, pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(bad)
+    })
+    let pill_busy = v.style(ui.Style {
+        bg: .Some(ui.Color.from_rgb(0x3a2a10u32, 1.0)), radius: 14.0, pad: ui.Insets.xy(12.0, 6.0),
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(warn)
+    })
+    let status_style = if app.error {
+        v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(bad) })
+    } else {
+        v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(muted) })
+    }
+
+    v.col("root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: root_style }) { mut v =>
+        // Header
+        v.row("header", ui.Box { w: .Fill, h: .Hug, gap: 10.0, align: ui.Align.Center }, { mut v =>
+            v.col("title_col", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }, { mut v =>
+                v.text("title", "ClashLite", title_style)
+                v.text("subtitle", "混合端口 :${app.settings.mixed_port}  ·  控制器 :${app.settings.controller_port}", sub_style)
+            })
+            if app.busy {
+                v.text("state", "处理中", pill_busy)
+            } else if app.running {
+                v.text("state", "运行中", pill_ok)
+            } else {
+                v.text("state", "已停止", pill_off)
+            }
+            v.button_styled("hide", "收起", btn_small, .HidePanel)
+        })
+
+        // Primary switches: big touch targets
+        v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, { mut v =>
+            if app.running {
+                v.button_box("core", "停止内核", .Fill, ui.Sizing.Fixed { pt: 58.0 }, btn_bad_soft, .ToggleCore)
+            } else {
+                v.button_box("core", "启动内核", .Fill, ui.Sizing.Fixed { pt: 58.0 }, btn_accent, .ToggleCore)
+            }
+            if app.proxy_on() {
+                v.button_box("proxy", "系统代理：开", .Fill, ui.Sizing.Fixed { pt: 58.0 }, btn_good_soft, .ToggleProxy)
+            } else {
+                v.button_box("proxy", "系统代理：关", .Fill, ui.Sizing.Fixed { pt: 58.0 }, btn_style, .ToggleProxy)
+            }
+        })
+
+        // Status line
+        let line = if app.busy && app.busy_text.len() > 0u64 {
+            app.busy_text.clone()
+        } else if app.running && app.pid > 0i32 {
+            "${app.status}  ·  PID ${app.pid}"
+        } else {
+            app.status.clone()
+        }
+        v.text("status", line, status_style)
+
+        // Group selector: one page of 3 tabs with prev/next paging.
+        if !app.groups.is_empty() {
+            let pages = app.group_pages()
+            let page = if app.group_page < pages { app.group_page } else { pages - 1u64 }
+            let start = page * MAX_GROUP_BUTTONS
+            v.row("groups_row", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }, { mut v =>
+                v.button_box("gprev", "‹", ui.Sizing.Fixed { pt: 42.0 }, ui.Sizing.Fixed { pt: 44.0 }, btn_small, .GroupPagePrev)
+                let gi: u64 = 0u64
+                while gi < MAX_GROUP_BUTTONS && start + gi < app.groups.len() {
+                    let ix = start + gi
+                    let gname = app.groups[ix].name.clone()
+                    let st = if ix == app.group_ix { group_sel } else { btn_small }
+                    v.button_box("g${ix}", gname, .Fill, ui.Sizing.Fixed { pt: 44.0 }, st, Msg.SelectGroup { ix })
+                    gi += 1u64
+                }
+                v.button_box("gnext", "›", ui.Sizing.Fixed { pt: 42.0 }, ui.Sizing.Fixed { pt: 44.0 }, btn_small, .GroupPageNext)
+            })
+        }
+
+        // Node list for the selected group
+        match app.current_group() {
+            .Some(g) => {
+                v.row("nodes_head", ui.Box { w: .Fill, h: .Hug, gap: 8.0, align: ui.Align.Center }, { mut v =>
+                    v.text("nodes_title", g.name.clone(), sub_style)
+                    v.text("nodes_now", "当前：${g.now}", sub_style)
+                })
+                v.scroll("nodes", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
+                    let ni: u64 = 0u64
+                    while ni < g.all.len() {
+                        let node = g.all[ni].clone()
+                        let selected = node == g.now
+                        let suffix = delay_suffix(app.delays, node)
+                        let label = if selected { "● ${node}${suffix}" } else { "   ${node}${suffix}" }
+                        let st = if selected { node_sel } else { node_style }
+                        v.button_box("n${ni}", label, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st, Msg.SelectNode { ix: ni })
+                        ni += 1u64
+                    }
+                })
+            }
+            .None => {
+                v.col("empty", ui.Box { w: .Fill, h: .Fill, align: ui.Align.Center, justify: ui.Justify.Center, gap: 8.0 }, { mut v =>
+                    if app.running {
+                        v.text("empty_title", "暂无分组数据", sub_style)
+                    } else {
+                        v.text("empty_title", "内核未运行", sub_style)
+                        v.text("empty_hint", "点击「启动内核」开始", sub_style)
+                    }
+                })
+            }
+        }
+
+        // Footer actions
+        v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+            v.button_box("test", "测速", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .TestDelays)
+            v.button_box("sub", "更新订阅", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .UpdateSub)
+            v.button_box("restart", "重启内核", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .RestartCore)
+        })
+    }
+}
+
+pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> ui.Cmds<Msg> needs { http.Client, SysWin, TrayWin } {
+    match msg {
+        .ToggleProxy => {
+            if app.proxy_on() {
+                let _ = proxy_set(false, app.settings.mixed_port)
+                app.want_proxy = false
+                app.status = "系统代理已关闭"
+                app.error = false
+            } else if app.running {
+                if proxy_set(true, app.settings.mixed_port) {
+                    app.status = "系统代理已开启 → 127.0.0.1:${app.settings.mixed_port}"
+                    app.error = false
+                } else {
+                    app.status = "设置系统代理失败"
+                    app.error = true
+                }
+            } else {
+                // Match the old app: start the core first, then enable the proxy once it is ready.
+                app.want_proxy = true
+                app.status = "正在启动内核…"
+                app.error = false
+                enqueue_job(jobs, .Start)
+            }
+        }
+        .ToggleCore => {
+            if app.running {
+                enqueue_job(jobs, .Stop)
+            } else {
+                enqueue_job(jobs, .Start)
+            }
+        }
+        .RestartCore => enqueue_job(jobs, .Restart)
+        .UpdateSub => enqueue_job(jobs, .UpdateSub)
+        .Refresh => enqueue_job(jobs, .Refresh)
+        .TestDelays => {
+            match app.current_group() {
+                .Some(g) => {
+                    let nodes = Vec.new<str>()
+                    for n in g.all {
+                        if n == "DIRECT" || n == "REJECT" || n == "PASS" || n == "COMPATIBLE" { continue }
+                        nodes.push(n.clone())
+                        if nodes.len() >= MAX_TEST_NODES { break }
+                    }
+                    if nodes.is_empty() {
+                        app.status = "当前分组没有可测速节点"
+                        app.error = true
+                    } else {
+                        app.busy = true
+                        app.busy_text = "正在测速…"
+                        app.delays = []
+                        enqueue_job(jobs, Job.TestDelays { nodes })
+                    }
+                }
+                .None => {
+                    app.status = "没有可用分组"
+                    app.error = true
+                }
+            }
+        }
+        .SelectGroup { ix } => {
+            if ix < app.groups.len() {
+                app.group_ix = ix
+                app.group_page = ix / MAX_GROUP_BUTTONS
+                app.group_name = app.groups[ix].name.clone()
+            }
+        }
+        .GroupPagePrev => {
+            if app.group_page > 0u64 { app.group_page -= 1u64 }
+        }
+        .GroupPageNext => {
+            let pages = app.group_pages()
+            if app.group_page + 1u64 < pages { app.group_page += 1u64 }
+        }
+        .SelectNode { ix } => {
+            match app.selected_group_index() {
+                .Some(gi) => {
+                    if ix < app.groups[gi].all.len() {
+                        let gname = app.groups[gi].name.clone()
+                        let kind = app.groups[gi].kind.clone()
+                        let node = app.groups[gi].all[ix].clone()
+                        if kind == "Selector" {
+                            if select_node(app.settings, gname, node) {
+                                app.groups[gi].now = node.clone()
+                                app.status = "已切换到 ${node}"
+                                app.error = false
+                            } else {
+                                app.status = "切换节点失败"
+                                app.error = true
+                            }
+                        } else {
+                            app.status = "该分组由 ${kind} 自动选择"
+                            app.error = false
+                        }
+                    }
+                }
+                .None => {}
+            }
+        }
+        .HidePanel => app.shown = false
+        .Quit => {
+            app.quit = true
+            cmds.quit()
+        }
+    }
+    move cmds
+}
+
+
+
+

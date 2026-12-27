@@ -17,11 +17,34 @@
 #include <wchar.h>
 
 int32_t cl_process_running(void);
+void cl_tray_notify_core_exit(void);
 
 static const wchar_t CL_INET_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 static HANDLE g_mutex = NULL;
 static HANDLE g_proc = NULL;
 static DWORD g_pid = 0u;
+static volatile LONG g_proc_gen = 0;
+
+typedef struct ProcWatch {
+    HANDLE proc;
+    LONG gen;
+} ProcWatch;
+
+static DWORD WINAPI proc_watch_thread(LPVOID param) {
+    ProcWatch *w = (ProcWatch *)param;
+    if (w == NULL) return 0u;
+    HANDLE proc = w->proc;
+    LONG gen = w->gen;
+    HeapFree(GetProcessHeap(), 0, w);
+    if (proc != NULL) {
+        (void)WaitForSingleObject(proc, INFINITE);
+        CloseHandle(proc);
+    }
+    if (InterlockedCompareExchange(&g_proc_gen, gen, gen) == gen) {
+        cl_tray_notify_core_exit();
+    }
+    return 0u;
+}
 
 static wchar_t *widen_alloc(const char *src, size_t len) {
     if (src == NULL) src = "";
@@ -34,6 +57,26 @@ static wchar_t *widen_alloc(const char *src, size_t len) {
         return NULL;
     }
     return buf;
+}
+
+// UTF-8 directory of the running executable (with trailing backslash), or 0 on failure.
+uint32_t cl_exe_dir(uint8_t *buf, uint32_t cap) {
+    if (buf == NULL || cap == 0u) return 0u;
+    wchar_t wide[1024];
+    DWORD n = GetModuleFileNameW(NULL, wide, (DWORD)(sizeof(wide) / sizeof(wide[0])));
+    if (n == 0u || n >= (DWORD)(sizeof(wide) / sizeof(wide[0]))) return 0u;
+    for (DWORD i = n; i > 0u; i--) {
+        if (wide[i - 1u] == L'\\' || wide[i - 1u] == L'/') {
+            n = i;
+            break;
+        }
+    }
+    int need = WideCharToMultiByte(CP_UTF8, 0, wide, (int)n, NULL, 0, NULL, NULL);
+    if (need <= 0 || (uint32_t)need >= cap) return 0u;
+    int got = WideCharToMultiByte(CP_UTF8, 0, wide, (int)n, (char *)buf, need, NULL, NULL);
+    if (got <= 0) return 0u;
+    buf[got] = 0u;
+    return (uint32_t)got;
 }
 
 // --- System proxy registry ------------------------------------------------------------------
@@ -92,7 +135,15 @@ int32_t cl_proxy_set(int32_t on, uint32_t port) {
 
 int32_t cl_single_instance(void) {
     if (g_mutex != NULL) return 1;
-    HANDLE m = CreateMutexW(NULL, TRUE, L"ClashLiteSingleInstance");
+    wchar_t name[160];
+    wcscpy(name, L"ClashLiteSingleInstance");
+    wchar_t inst[64];
+    DWORD inst_len = GetEnvironmentVariableW(L"CLASHLITE_INSTANCE", inst, 64u);
+    if (inst_len > 0u && inst_len < 64u) {
+        wcscat(name, L"-");
+        wcscat(name, inst);
+    }
+    HANDLE m = CreateMutexW(NULL, TRUE, name);
     if (m == NULL) return 0;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(m);
@@ -189,6 +240,21 @@ int32_t cl_process_start(const char *exe_utf8,
             CloseHandle(pi.hThread);
             g_proc = pi.hProcess;
             g_pid = pi.dwProcessId;
+            LONG gen = InterlockedIncrement(&g_proc_gen);
+            HANDLE dup = NULL;
+            if (DuplicateHandle(GetCurrentProcess(), pi.hProcess, GetCurrentProcess(), &dup,
+                                0, FALSE, DUPLICATE_SAME_ACCESS) && dup != NULL) {
+                ProcWatch *w = (ProcWatch *)HeapAlloc(GetProcessHeap(), 0, sizeof(ProcWatch));
+                if (w != NULL) {
+                    w->proc = dup;
+                    w->gen = gen;
+                    HANDLE th = CreateThread(NULL, 0, proc_watch_thread, w, 0, NULL);
+                    if (th != NULL) CloseHandle(th);
+                    else { CloseHandle(dup); HeapFree(GetProcessHeap(), 0, w); }
+                } else {
+                    CloseHandle(dup);
+                }
+            }
             answer = (int32_t)pi.dwProcessId;
         }
     }
@@ -213,6 +279,7 @@ int32_t cl_process_pid(void) {
 }
 
 int32_t cl_process_stop(void) {
+    InterlockedIncrement(&g_proc_gen);
     if (g_proc == NULL) return 1;
     (void)TerminateProcess(g_proc, 1u);
     (void)WaitForSingleObject(g_proc, 5000u);

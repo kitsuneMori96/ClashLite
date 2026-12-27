@@ -1,17 +1,293 @@
 namespace clashlite
 
-fn run() -> u8 needs { std.mem.Arena, std.sys.Clock, std.sys.Net, TrayWin, SysWin } {
-    if !single_instance() { return 0u8 }
-    tray_start()
-    defer tray_join()
-    tray_set_tip("ClashLite")
-    let _ = port_open(7890u16)
-    sleep_ms(50u32)
+// Composition root: CLI command dispatch, the single-instance guard + tray thread, the
+// background worker task and the touch panel UI loop.
+
+@derive(Copy, Eq, Show)
+pub struct Win {}
+
+fn parse_u16(s: str) -> Option<u16> {
+    if s.len() == 0u64 || s.len() > 5u64 { return .None }
+    let n: u64 = 0u64
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10u64 + (c - 48u8).to_u64()
+    }
+    if n > 0u64 && n <= 65535u64 { Option.Some(n.to_u16()) } else { Option.None }
+}
+
+fn panel_spec(shown: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec {
+        kind: .FloatingPanel {
+            size: ui.app.Size.new(PANEL_W, PANEL_H),
+            origin: .None,
+            focus: ui.PanelFocus.Activating,
+            ignores_mouse: false,
+            close: ui.app.ClosePolicy.Hide,
+            visible: shown
+        }
+    }
+}
+
+fn drain_events(events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>) -> Vec<WorkerEvent> {
+    let out = Vec.new<WorkerEvent>()
+    loop {
+        let got: Option<WorkerEvent> = std.sync.Shared.with_mutex(events, |mut v: Vec<WorkerEvent>| -> Option<WorkerEvent> {
+            try { Option.Some(v.pop()?) } catch { std.NotFound { .. } => Option.None }
+        })
+        match move got {
+            .Some(ev) => out.push(move ev)
+            .None => break
+        }
+    }
+    out
+}
+
+fn run_ui(
+    settings: Settings,
+    dir: str,
+    jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>,
+    events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
+    host_cell: std.sync.Shared<std.sync.Mutex<u64>>,
+) -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.sys.Env, std.mem.Arena } {
+    let r = ui.app.Runner.open<Win, Msg>()
+    defer r.close()
+    r.set_quit_policy(ui.app.QuitPolicy.Explicit)
+    r.set_idle_wait_ms(500u64)
+    let app = app_new(settings, dir)
+    if std.sys.Env.var_non_empty("CLASHLITE_SHOW") is .Some(_) { app.shown = true }
+    let host: u64 = 0u64
+    let spec_shown = false
+    let placed = false
+    let last_tip = ""
+    let clean = false
+    defer { if !clean { r.abort_turn() } }
+
+    while !r.should_exit() {
+        if app.quit { break }
+        clean = false
+
+        // Declare the panel at its current visibility before polling.
+        r.sh.clear()
+        r.sh.window_with(Win {}, "ClashLite", panel_spec(app.shown))
+        r.sh.on_close(.HidePanel)
+        r.reconcile_windows()
+        spec_shown = app.shown
+        let h = r.window_handle(Win {})
+        if h != 0u64 && host != h {
+            host = h
+            TrayWin.handoff(h)
+            let _ = std.sync.Shared.with_mutex(host_cell, |mut v: u64| -> () { v = h })
+            if !app.booted {
+                app.booted = true
+                enqueue_job(jobs, .Boot)
+            }
+        }
+
+        let changed = false
+        let quit_now = false
+
+        // Drain tray / hotkey / process-watcher events.
+        loop {
+            let ev = tray_poll_event()
+            if ev == TRAY_EVENT_NONE { break }
+            changed = true
+            if ev == TRAY_EVENT_OPEN_PANEL {
+                app.shown = !app.shown
+                if app.shown {
+                    app.status = if app.running { "内核运行中" } else { "内核未运行" }
+                    app.error = false
+                }
+            } else if ev == TRAY_EVENT_QUIT {
+                quit_now = true
+                break
+            } else if ev == TRAY_EVENT_CORE_EXIT {
+                if app.running && !app.busy {
+                    app.running = false
+                    app.pid = 0i32
+                    app.groups = []
+                    app.delays = []
+                    app.group_name = ""
+                    app.group_ix = 0u64
+                    if proxy_enabled() && proxy_points_to(app.settings.mixed_port) {
+                        let _ = proxy_set(false, app.settings.mixed_port)
+                    }
+                    app.status = "内核已退出，系统代理已关闭"
+                    app.error = true
+                }
+            }
+        }
+
+        // Drain background worker results.
+        let evs = drain_events(events)
+        if evs.len() > 0u64 { changed = true }
+        loop {
+            let got: Option<WorkerEvent> = try { Option.Some(evs.pop()?) } catch { std.NotFound { .. } => Option.None }
+            match move got {
+                .Some(ev) => app.apply_event(move ev)
+                .None => break
+            }
+        }
+
+        if quit_now || app.quit {
+            clean = true
+            break
+        }
+
+        // Visibility might have changed from a tray click or worker event.
+        if app.shown != spec_shown {
+            spec_shown = app.shown
+            r.sh.clear()
+            r.sh.window_with(Win {}, "ClashLite", panel_spec(app.shown))
+            r.sh.on_close(.HidePanel)
+            r.reconcile_windows()
+            changed = true
+        }
+        if app.shown && !placed && host != 0u64 {
+            panel_place(host)
+            placed = true
+        }
+        if !app.shown { placed = false }
+
+        let tip = tray_tip(app)
+        if tip != last_tip {
+            last_tip = tip.clone()
+            tray_set_tip(tip)
+        }
+        if changed && host != 0u64 {
+            r.invalidate(Win {})
+        }
+
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() {
+                        clean = true
+                        return 0u8
+                    }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw_panel(app, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    let next = app.handle(move msg, sink, jobs)
+                    pump = r.end_on_any(slot, move next)
+                }
+                .ShellChange { slot, info } => {
+                    let _ = slot
+                    let _ = info
+                    pump = .Done
+                }
+            }
+        }
+        // ClosePolicy.Hide hides the host window on Alt+F4 without telling the app; detect it
+        // here so the next tray click opens the panel again in one step.
+        if app.shown && host != 0u64 && !panel_visible(host) {
+            app.shown = false
+            spec_shown = false
+            r.sh.clear()
+            r.sh.window_with(Win {}, "ClashLite", panel_spec(false))
+            r.sh.on_close(.HidePanel)
+            r.reconcile_windows()
+        }
+        clean = true
+    }
     0u8
 }
 
+fn run_cli(args: Vec<str>) -> u8 needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Env, std.mem.Arena } {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--selftest" {
+            let port: Option<u16> = .None
+            if i + 1u64 < args.len() {
+                port = parse_u16(args[i + 1u64])
+                if port is .Some(_) { i += 1u64 }
+            }
+            return run_selftest(port)
+        } else if a == "--update-sub" {
+            return run_update_sub()
+        } else if a == "--proxy-on" {
+            return run_proxy(true)
+        } else if a == "--proxy-off" {
+            return run_proxy(false)
+        }
+        i += 1u64
+    }
+    255u8
+}
+
+fn run_gui() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.mem.Arena } {
+    if !single_instance() { return 0u8 }
+    tray_start()
+    defer tray_join()
+    let dir = data_dir()
+    let settings = load_settings(dir)
+    tray_set_tip("ClashLite")
+    let jobs = std.sync.Shared.new_mutex<Vec<Job>>([])
+    let events = std.sync.Shared.new_mutex<Vec<WorkerEvent>>([])
+    let host_cell = std.sync.Shared.new_mutex<u64>(0u64)
+    let code: u8 = 0u8
+    scope {
+        let worker_settings = clone_settings(settings)
+        let worker_dir = dir.clone()
+        let t = fork {
+            worker_main(worker_settings, worker_dir, Bus {
+                jobs: jobs.share(),
+                events: events.share(),
+                host: host_cell.share()
+            })
+        }
+        code = run_ui(settings, dir, jobs, events, host_cell)
+        enqueue_job(jobs, .Shutdown)
+        std.tasks.Task.join_ok(move t)
+    }
+    std.sync.Shared.release_mutex(move jobs)
+    std.sync.Shared.release_mutex(move events)
+    std.sync.Shared.release_mutex(move host_cell)
+    code
+}
+
+fn run_main() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.mem.Arena } {
+    let args = std.os.args()
+    let cli = run_cli(args)
+    if cli != 255u8 { return cli }
+    run_gui()
+}
+
 pub fn main() -> u8 {
-    provide { std.mem.Arena, std.sys.Host, TrayWin, SysWin } {
-        run()
+    provide {
+        std.mem.Arena,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+        ui.WindowHost,
+        TrayWin,
+        SysWin
+    } {
+        run_main()
     }
 }
+
+
+
+

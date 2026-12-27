@@ -1,0 +1,197 @@
+namespace clashlite
+
+// mihomo controller API and subscription download, using Blood's own HTTP/TLS stack.
+
+pub struct Group {
+    pub name: str
+    pub kind: str
+    pub now: str
+    pub all: Vec<str>
+}
+
+pub const DELAY_TEST_URL: str = "https://www.gstatic.com/generate_204"
+
+pub fn clone_group(g: Group) -> Group {
+    let all = Vec.new<str>()
+    for n in g.all { all.push(n.clone()) }
+    Group { name: g.name.clone(), kind: g.kind.clone(), now: g.now.clone(), all }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, s)
+    out
+}
+
+fn api_url(s: Settings, path: str) -> str {
+    "http://127.0.0.1:${s.controller_port}${path}"
+}
+
+fn api_get(s: Settings, path: str) -> Option<str> needs { http.Client } {
+    let req0 = http.ClientRequest.get(api_url(s, path))
+    let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => return Option.None, http.InvalidHeader.BadNameByte { .. } => return Option.None, http.InvalidHeader.BadValueByte { .. } => return Option.None, http.InvalidHeader.EmptyBearerToken => return Option.None }
+    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
+    if !resp.is_ok() { return Option.None }
+    let text = try { resp.text()? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
+    Option.Some(text)
+}
+
+fn api_put_json(s: Settings, path: str, body: str) -> bool needs { http.Client } {
+    let req0 = http.ClientRequest.put(api_url(s, path)).with_json_body(body)
+    let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => return false, http.InvalidHeader.BadNameByte { .. } => return false, http.InvalidHeader.BadValueByte { .. } => return false, http.InvalidHeader.EmptyBearerToken => return false }
+    let resp = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } => return false, http.ClientError.Response { .. } => return false }
+    resp.is_ok()
+}
+
+pub fn controller_version(s: Settings) -> Option<str> needs { http.Client } {
+    api_get(s, "/version")
+}
+
+pub fn fetch_groups(s: Settings) -> Option<Vec<Group>> needs { http.Client } {
+    let body = api_get(s, "/proxies")?
+    Option.Some(parse_groups(body))
+}
+
+fn node_allowed_type(kind: str) -> bool {
+    kind == "Selector" || kind == "Fallback" || kind == "URLTest" || kind == "LoadBalance"
+}
+
+fn value_str(v: std.json.Value) -> str {
+    match v {
+        .Str { value } => value.clone()
+        _ => ""
+    }
+}
+
+pub fn parse_groups(json: str) -> Vec<Group> {
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(json), 128u64)? } catch { std.json.Bad { .. } => return [] }
+    let proxies = try { root.get("proxies")? } catch { std.NotFound { .. } => return [] }
+    let out = Vec.new<Group>()
+    if proxies is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let node = values[i]
+            let kind = match node {
+                .Object { .. } => {
+                    let t = try { node.get("type")? } catch { std.NotFound { .. } => continue }
+                    value_str(t)
+                }
+                _ => continue
+            }
+            if !node_allowed_type(kind) { continue }
+            let now = match node {
+                .Object { .. } => {
+                    let n = try { node.get("now")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                    value_str(n)
+                }
+                _ => ""
+            }
+            let all = Vec.new<str>()
+            if node is .Object { .. } {
+                let a = try { node.get("all")? } catch { std.NotFound { .. } => std.json.Value.Null }
+                if a is .List { items } {
+                    for j in 0..items.len() {
+                        all.push(value_str(items[j]))
+                    }
+                }
+            }
+            out.push(Group { name: keys[i].clone(), kind: kind, now: now, all: all })
+        }
+    }
+    out.sort_by(|a, b| std.text.cmp(a.name, b.name))
+    out
+}
+
+pub fn primary_group(groups: Vec<Group>) -> Option<u64> {
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.kind == "Selector" && g.name.contains("选择") { return .Some(i) }
+    }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.kind == "Selector" && g.name != "GLOBAL" && g.all.len() > 1u64 { return .Some(i) }
+    }
+    for i in 0..groups.len() {
+        let g = groups[i]
+        if g.kind == "Selector" && g.name != "GLOBAL" { return .Some(i) }
+    }
+    .None
+}
+
+pub fn select_node(s: Settings, group: str, node: str) -> bool needs { http.Client } {
+    let path = "/proxies/${url_encode(group)}"
+    let body = "{\"name\":\"${node.replace("\\", "\\\\").replace("\"", "\\\"")}\"}"
+    api_put_json(s, path, body)
+}
+
+pub fn test_delay(s: Settings, node: str, timeout_ms: u32) -> i32 needs { http.Client } {
+    let path = "/proxies/${url_encode(node)}/delay?timeout=${timeout_ms}&url=${url_encode(DELAY_TEST_URL)}"
+    let body = match api_get(s, path) {
+        .Some(v) => v
+        .None => return -1i32
+    }
+    delay_from_body(body)
+}
+
+pub fn reload_config(s: Settings, path: str) -> bool needs { http.Client } {
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"")
+    let body = "{\"path\":\"${escaped}\"}"
+    api_put_json(s, "/configs?force=true", body)
+}
+
+fn response_text(r: std.Result<http.ClientResponse, http.ClientError>) -> Option<str> {
+    match r {
+        .Ok { value } => {
+            if !value.is_ok() { return Option.None }
+            let t = try { value.text()? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
+            Option.Some(t)
+        }
+        .Err { .. } => Option.None
+    }
+}
+
+fn delay_from_body(body: str) -> i32 {
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(body), 32u64)? } catch { std.json.Bad { .. } => return -1i32 }
+    let delay = try { root.get("delay")? } catch { std.NotFound { .. } => return -1i32 }
+    let n = std.json.Value.as_u64(delay) ?? 0u64
+    if n == 0u64 { -1i32 } else { n.to_i32() }
+}
+
+/// Measure delays for many nodes at once (bounded in-flight) and return `(node, ms)` in input order.
+pub fn test_delays(s: Settings, nodes: Vec<str>, timeout_ms: u32, max_in_flight: u64) -> Vec<(str, i32)> needs { http.Client } {
+    let out = Vec.new<(str, i32)>()
+    if nodes.is_empty() { return out }
+    let reqs = Vec.new<http.ClientRequest>()
+    for n in nodes {
+        let path = "/proxies/${url_encode(n)}/delay?timeout=${timeout_ms}&url=${url_encode(DELAY_TEST_URL)}"
+        let req0 = http.ClientRequest.get(api_url(s, path))
+        let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => continue, http.InvalidHeader.BadNameByte { .. } => continue, http.InvalidHeader.BadValueByte { .. } => continue, http.InvalidHeader.EmptyBearerToken => continue }
+        reqs.push(move req)
+    }
+    if reqs.is_empty() { return out }
+    let batch = if max_in_flight == 0u64 { 1u64 } else { max_in_flight }
+    let results = http.Client.execute_all(reqs, batch)
+    let i: u64 = 0u64
+    while i < nodes.len() && i < results.len() {
+        let ms = match response_text(results[i]) {
+            .Some(body) => delay_from_body(body)
+            .None => -1i32
+        }
+        out.push((nodes[i].clone(), ms))
+        i += 1u64
+    }
+    out
+}
+
+pub fn download_subscription(s: Settings) -> Option<str> needs { http.Client } {
+    let req0 = http.ClientRequest.get(s.subscription_url)
+    let req1 = try { req0.with_header("User-Agent", s.subscription_user_agent)? } catch { http.InvalidHeader.EmptyName => return Option.None, http.InvalidHeader.BadNameByte { .. } => return Option.None, http.InvalidHeader.BadValueByte { .. } => return Option.None, http.InvalidHeader.EmptyBearerToken => return Option.None }
+    let resp = try { http.Client.execute(req1)? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
+    if !resp.is_ok() { return Option.None }
+    let text = try { resp.text()? } catch { http.ClientError.Request { .. } => return Option.None, http.ClientError.Response { .. } => return Option.None }
+    Option.Some(text)
+}
+
+
+
+
+

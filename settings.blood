@@ -1,0 +1,110 @@
+namespace clashlite
+
+// Settings and data paths. Kept compatible with the original C# ClashLite `settings.json`.
+
+pub const DEFAULT_SUB_URL: str = ""
+pub const DEFAULT_MIXED_PORT: u16 = 7890u16
+pub const DEFAULT_CONTROLLER_PORT: u16 = 9090u16
+pub const DEFAULT_SECRET: str = "clashlite"
+pub const DEFAULT_UA: str = "clash-verge/v2.5.10"
+
+pub struct Settings {
+    pub subscription_url: str = DEFAULT_SUB_URL
+    pub mixed_port: u16 = DEFAULT_MIXED_PORT
+    pub controller_port: u16 = DEFAULT_CONTROLLER_PORT
+    pub controller_secret: str = DEFAULT_SECRET
+    pub subscription_user_agent: str = DEFAULT_UA
+}
+
+pub fn join_path(a: str, b: str) -> str {
+    let out = a.clone()
+    if !out.ends_with("\\") && !out.ends_with("/") {
+        out.push("\\")
+    }
+    out.push(b)
+    out
+}
+
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let d = match std.sys.Env.var_non_empty("CLASHLITE_HOME") {
+        .Some(v) => v.clone()
+        .None => {
+            let base = std.sys.Env.var_non_empty("APPDATA") ?? "."
+            join_path(base, "ClashLite")
+        }
+    }
+    let _ = try { std.sys.Fs.make_dir_all(d)?; true } catch { std.sys.IoError { .. } => false }
+    d
+}
+
+pub fn path_in(dir: str, name: str) -> str { join_path(dir, name) }
+
+priv fn json_escape(s: str) -> str {
+    s.replace("\\", "\\\\").replace("\"", "\\\"")
+}
+
+priv fn json_str_field(v: std.json.Value, key: str, fallback: str) -> str {
+    let got = try { v.get(key)? } catch { std.NotFound { .. } => return fallback.clone() }
+    match got {
+        .Str { value } => value.clone()
+        _ => fallback.clone()
+    }
+}
+
+priv fn json_port_field(v: std.json.Value, key: str, fallback: u16) -> u16 {
+    let got = try { v.get(key)? } catch { std.NotFound { .. } => return fallback }
+    if got is .Number {
+        let n = std.json.Value.as_u64(got) ?? fallback.to_u64()
+        if n > 0u64 && n <= 65535u64 { return n.to_u16() }
+    }
+    fallback
+}
+
+pub fn clone_settings(s: Settings) -> Settings {
+    Settings {
+        subscription_url: s.subscription_url.clone()
+        mixed_port: s.mixed_port
+        controller_port: s.controller_port
+        controller_secret: s.controller_secret.clone()
+        subscription_user_agent: s.subscription_user_agent.clone()
+    }
+}
+
+pub fn load_settings(dir: str) -> Settings needs { std.sys.Fs } {
+    let path = path_in(dir, "settings.json")
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if exists {
+        let text = try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { .. } => return default_and_save(dir)
+            std.Malformed { .. } => return default_and_save(dir)
+        }
+        let parsed = try { std.json.decode_value_bytes(std.bytes.of_str(text), 64u64)? } catch {
+            std.json.Bad { .. } => return default_and_save(dir)
+        }
+        if parsed is .Object {
+            let s = Settings {
+                subscription_url: json_str_field(parsed, "SubscriptionUrl", DEFAULT_SUB_URL)
+                mixed_port: json_port_field(parsed, "MixedPort", DEFAULT_MIXED_PORT)
+                controller_port: json_port_field(parsed, "ControllerPort", DEFAULT_CONTROLLER_PORT)
+                controller_secret: json_str_field(parsed, "ControllerSecret", DEFAULT_SECRET)
+                subscription_user_agent: json_str_field(parsed, "SubscriptionUserAgent", DEFAULT_UA)
+            }
+            return s
+        }
+    }
+    default_and_save(dir)
+}
+
+priv fn default_and_save(dir: str) -> Settings needs { std.sys.Fs } {
+    let s = Settings {}
+    save_settings(dir, s)
+    s
+}
+
+pub fn save_settings(dir: str, s: Settings) needs { std.sys.Fs } {
+    let path = path_in(dir, "settings.json")
+    let text = "{\n  \"SubscriptionUrl\": \"${json_escape(s.subscription_url)}\",\n  \"MixedPort\": ${s.mixed_port},\n  \"ControllerPort\": ${s.controller_port},\n  \"ControllerSecret\": \"${json_escape(s.controller_secret)}\",\n  \"SubscriptionUserAgent\": \"${json_escape(s.subscription_user_agent)}\"\n}\n"
+    let _ = try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+

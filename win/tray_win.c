@@ -37,6 +37,7 @@
 #define CL_EVENT_CORE_EXIT (-3)
 
 extern uint64_t ui_win_post_wake(uint64_t host);
+extern uint64_t ui_win_hwnd_for_host(uint64_t host);
 
 static const wchar_t CL_TRAY_CLASS[] = L"ClashLiteTrayWindowClass";
 static const wchar_t CL_TRAY_TITLE[] = L"ClashLite Tray";
@@ -301,6 +302,48 @@ void cl_tray_start(void) {
     if (g_thread != NULL) {
         (void)WaitForSingleObject(g_started, 3000u);
     }
+}
+
+// Wake the UI host from any thread (used by the background worker).
+uint64_t cl_tray_wake(uint64_t host) {
+    return ui_win_post_wake(host);
+}
+
+// Anchor the panel to the bottom-right corner of the monitor's work area, above the taskbar,
+// and bring it to the foreground for touch input.
+int32_t cl_panel_place(uint64_t host) {
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    if (hwnd == NULL || !IsWindow(hwnd)) return 0;
+    HMONITOR mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.cbSize = sizeof(mi);
+    RECT work;
+    if (mon != NULL && GetMonitorInfoW(mon, &mi)) {
+        work = mi.rcWork;
+    } else {
+        work.left = 0; work.top = 0;
+        work.right = GetSystemMetrics(SM_CXSCREEN);
+        work.bottom = GetSystemMetrics(SM_CYSCREEN);
+    }
+    RECT rc;
+    if (!GetWindowRect(hwnd, &rc)) return 0;
+    int w = rc.right - rc.left;
+    int h = rc.bottom - rc.top;
+    int margin = 24;
+    int x = work.right - w - margin;
+    int y = work.bottom - h - margin;
+    if (x < work.left) x = work.left;
+    if (y < work.top) y = work.top;
+    SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    (void)SetForegroundWindow(hwnd);
+    return 1;
+}
+
+// True when the panel window is currently visible on screen.
+int32_t cl_panel_visible(uint64_t host) {
+    HWND hwnd = (HWND)ui_win_hwnd_for_host(host);
+    return (hwnd != NULL && IsWindowVisible(hwnd)) ? 1 : 0;
 }
 
 void cl_tray_handoff(uint64_t host) {

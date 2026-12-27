@@ -4,16 +4,19 @@ namespace clashlite
 // C shims under `win/`. Application modules stay free of raw FFI except through these wrappers.
 // Sleep and localhost port probing use Blood's own `std.sys.Clock` / `std.sys.Net` layers.
 
-extern service TrayWin {
+shareable extern service TrayWin {
     fn start() = "cl_tray_start"
     fn handoff(host: u64) = "cl_tray_handoff"
     fn set_tip(text: std.ffi.CStr) = "cl_tray_set_tip"
     fn stop() = "cl_tray_stop"
     fn join() = "cl_tray_join"
     fn poll_event() -> i32 = "cl_tray_poll_event"
+    fn wake(host: u64) -> u64 = "cl_tray_wake"
+    fn panel_place(host: u64) -> i32 = "cl_panel_place"
+    fn panel_visible(host: u64) -> i32 = "cl_panel_visible"
 }
 
-extern service SysWin {
+shareable extern service SysWin {
     fn proxy_enabled() -> i32 = "cl_proxy_enabled"
     fn proxy_points_to(port: u32) -> i32 = "cl_proxy_points_to"
     fn proxy_set(on: i32, port: u32) -> i32 = "cl_proxy_set"
@@ -24,6 +27,7 @@ extern service SysWin {
     fn process_stop() -> i32 = "cl_process_stop"
     fn process_run(exe: std.ffi.CStr, args: std.ffi.CStr, workdir: std.ffi.CStr, log: std.ffi.CStr, timeout_ms: u32) -> i32 = "cl_process_run"
     fn open_path(path: std.ffi.CStr, mode: i32) -> i32 = "cl_open_path"
+    fn exe_dir(mut buf: [u8], cap: u32) -> u32 = "cl_exe_dir"
 }
 
 /// Tray event codes returned by `poll_event`.
@@ -49,6 +53,10 @@ pub fn tray_stop() needs { TrayWin } { TrayWin.stop() }
 pub fn tray_join() needs { TrayWin } { TrayWin.join() }
 pub fn tray_poll_event() -> i32 needs { TrayWin } { TrayWin.poll_event() }
 
+pub fn panel_place(host: u64) needs { TrayWin } { let _ = TrayWin.panel_place(host) }
+
+pub fn panel_visible(host: u64) -> bool needs { TrayWin } { TrayWin.panel_visible(host) != 0i32 }
+
 pub fn proxy_enabled() -> bool needs { SysWin } { SysWin.proxy_enabled() != 0i32 }
 
 pub fn proxy_points_to(port: u16) -> bool needs { SysWin } {
@@ -62,17 +70,24 @@ pub fn proxy_set(on: bool, port: u16) -> bool needs { SysWin } {
 
 pub fn single_instance() -> bool needs { SysWin } { SysWin.single_instance() != 0i32 }
 
-pub fn process_start(exe: str, args: str, workdir: str, log: str) -> i32 needs { SysWin, std.mem.Arena } {
-    SysWin.process_start(safe_cstr(exe), safe_cstr(args), safe_cstr(workdir), safe_cstr(log))
+pub struct ProcessSpec {
+    pub exe: str
+    pub args: str
+    pub workdir: str
+    pub log: str
+}
+
+pub fn process_start(cmd: ProcessSpec) -> i32 needs { SysWin, std.mem.Arena } {
+    SysWin.process_start(safe_cstr(cmd.exe), safe_cstr(cmd.args), safe_cstr(cmd.workdir), safe_cstr(cmd.log))
 }
 
 pub fn process_running() -> bool needs { SysWin } { SysWin.process_running() != 0i32 }
 pub fn process_pid() -> i32 needs { SysWin } { SysWin.process_pid() }
 pub fn process_stop() needs { SysWin } { let _ = SysWin.process_stop() }
 
-pub fn process_run(exe: str, args: str, workdir: str, log: str, timeout_ms: u64) -> i32 needs { SysWin, std.mem.Arena } {
+pub fn process_run(cmd: ProcessSpec, timeout_ms: u64) -> i32 needs { SysWin, std.mem.Arena } {
     let t = if timeout_ms > 0xFFFFFFFFu64 { 0xFFFFFFFFu32 } else { timeout_ms.to_u32() }
-    SysWin.process_run(safe_cstr(exe), safe_cstr(args), safe_cstr(workdir), safe_cstr(log), t)
+    SysWin.process_run(safe_cstr(cmd.exe), safe_cstr(cmd.args), safe_cstr(cmd.workdir), safe_cstr(cmd.log), t)
 }
 
 /// True when 127.0.0.1:<port> accepts a TCP connection within 300 ms.
@@ -104,3 +119,12 @@ pub fn open_path(path: str, mode: i32) -> bool needs { SysWin, std.mem.Arena } {
 pub fn sleep_ms(ms: u32) needs { std.sys.Clock } {
     std.time.sleep(std.time.millis(ms.to_i64()))
 }
+
+/// Directory containing the running executable, with a trailing backslash (empty on failure).
+pub fn exe_dir() -> str needs { SysWin } {
+    let buf = Vec.filled(1024u64, 0u8)
+    let n = SysWin.exe_dir(mut buf, 1024u32)
+    if n == 0u32 { return "" }
+    std.text.from_utf8_slice(buf[0u64..n.to_u64()]) ?? ""
+}
+

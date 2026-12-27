@@ -1,0 +1,217 @@
+namespace clashlite
+
+// Mihomo process lifecycle, configuration rebuild and subscription updates. Blocking work is
+// driven from the background worker (or directly by the CLI commands), never from the UI thread.
+
+pub const CORE_READY_TIMEOUT_MS: u64 = 30_000u64
+pub const MIXED_READY_TIMEOUT_MS: u64 = 20_000u64
+pub const VALIDATE_TIMEOUT_MS: u64 = 30_000u64
+pub const DELAY_TIMEOUT_MS: u32 = 2_500u32
+pub const MAX_NODES: u64 = 80u64
+
+pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => Option.None, std.Malformed => Option.None }
+}
+
+pub fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.write_text(path, text)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn remove_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.remove(path)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { let _ = std.sys.Fs.copy_file(from, to)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn core_exe() -> str needs { SysWin, std.mem.Arena } {
+    join_path(exe_dir(), "mihomo.exe")
+}
+
+pub fn config_path(dir: str) -> str { path_in(dir, "config.yaml") }
+pub fn profile_path(dir: str) -> str { path_in(dir, "profile.yaml") }
+pub fn core_log_path(dir: str) -> str { path_in(dir, "core.log") }
+pub fn cmd_out_path(dir: str) -> str { path_in(dir, "cmd_out.txt") }
+pub fn selftest_out_path(dir: str) -> str { path_in(dir, "selftest.txt") }
+
+/// Quote one argument for a Windows command line.
+fn quote_arg(s: str) -> str {
+    "\"${s.replace("\"", "\\\"")}\""
+}
+
+pub fn core_start(s: Settings, dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Net, std.sys.Fs, std.mem.Arena } {
+    if process_running() { return true }
+    let exe = core_exe()
+    if !file_exists(exe) { return false }
+    if !file_exists(cfg_path) { return false }
+    if port_open(s.mixed_port) { return false }
+    let args = "-d ${quote_arg(dir)} -f ${quote_arg(cfg_path)}"
+    let pid = process_start(ProcessSpec { exe, args, workdir: exe_dir(), log: core_log_path(dir) })
+    pid > 0i32
+}
+
+pub fn core_stop() needs { SysWin } {
+    process_stop()
+}
+
+/// Rebuild `config.yaml` from the cached `profile.yaml` when the config is missing.
+pub fn ensure_config(s: Settings, dir: str) -> bool needs { std.sys.Fs } {
+    let cfg = config_path(dir)
+    if file_exists(cfg) { return true }
+    let prof = profile_path(dir)
+    let raw = match read_text_file(prof) {
+        .Some(v) => v
+        .None => return false
+    }
+    write_text_file(cfg, rebuild_config(raw, s))
+}
+
+/// Validate `mihomo -t` on a config file.
+pub fn validate_config(dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.Fs, std.mem.Arena } {
+    let exe = core_exe()
+    if !file_exists(exe) { return false }
+    let args = "-t -d ${quote_arg(dir)} -f ${quote_arg(cfg_path)}"
+    let rc = process_run(ProcessSpec { exe, args, workdir: exe_dir(), log: path_in(dir, "validate.log") }, VALIDATE_TIMEOUT_MS)
+    rc == 0i32
+}
+
+/// Download the subscription, validate it and atomically replace the profile and config.
+/// Returns `(ok, message)`.
+pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Client, SysWin, std.sys.Fs, std.mem.Arena } {
+    let raw = match download_subscription(s) {
+        .Some(v) => v
+        .None => return (false, "订阅下载失败")
+    }
+    if !std.text.ascii_lower_str(raw).contains("proxies:") {
+        return (false, "订阅内容无效（缺少 proxies 段）")
+    }
+    let cfg = rebuild_config(raw, s)
+    let tmp = "${config_path(dir)}.new"
+    if !write_text_file(tmp, cfg) { return (false, "写入临时配置失败") }
+    if !validate_config(dir, tmp) {
+        let _ = remove_file(tmp)
+        return (false, "配置校验失败，未替换")
+    }
+    let prof = profile_path(dir)
+    let dst = config_path(dir)
+    if !write_text_file(prof, raw) {
+        let _ = remove_file(tmp)
+        return (false, "写入 profile.yaml 失败")
+    }
+    if file_exists(dst) { let _ = copy_file(dst, "${dst}.bak") }
+    if !file_exists(tmp) { return (false, "临时配置丢失") }
+    // Move the validated file into place (fall back to copy + remove).
+    let moved = try { std.sys.Fs.rename(tmp, dst)?; true } catch { std.sys.IoError { .. } => false }
+    if !moved {
+        let _ = copy_file(tmp, dst)
+        let _ = remove_file(tmp)
+    }
+    let size = try { std.sys.Fs.stat(dst)?.len } catch { std.sys.IoError { .. } => 0u64 }
+    (true, "订阅已更新（${size} 字节）")
+}
+
+/// Ensure a profile/config exists and start the core, waiting until the controller answers.
+/// Returns the group list when ready.
+pub fn start_core_ready(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    if !ensure_config(s, dir) {
+        return (false, [], "缺少配置且没有缓存订阅")
+    }
+    if process_running() {
+        let groups = fetch_groups(s) ?? []
+        return (true, groups, "内核运行中")
+    }
+    let cfg = config_path(dir)
+    if !core_start(s, dir, cfg) {
+        let msg = if !file_exists(core_exe()) {
+            "缺少 mihomo.exe"
+        } else if !file_exists(cfg) {
+            "缺少 config.yaml"
+        } else if port_open(s.mixed_port) {
+            "混合端口 ${s.mixed_port} 已被占用"
+        } else {
+            "内核启动失败"
+        }
+        return (false, [], msg)
+    }
+    if !port_wait(s.controller_port, CORE_READY_TIMEOUT_MS) {
+        core_stop()
+        return (false, [], "控制器未在 30 秒内就绪")
+    }
+    let _ = port_wait(s.mixed_port, MIXED_READY_TIMEOUT_MS)
+    let groups = fetch_groups(s) ?? []
+    (true, groups, "内核已启动")
+}
+
+/// Download/start everything needed for a fresh install.
+pub fn boot_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    if !file_exists(config_path(dir)) {
+        if !file_exists(profile_path(dir)) {
+            let (ok, msg) = update_subscription(s, dir)
+            if !ok { return (false, [], msg) }
+        } else {
+            let _ = ensure_config(s, dir)
+        }
+    }
+    start_core_ready(s, dir)
+}
+
+/// Restart the core and wait for the controller.
+pub fn restart_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    core_stop()
+    let _ = port_wait(s.mixed_port, 3000u64)
+    start_core_ready(s, dir)
+}
+
+/// Reload the running core's config through the controller, falling back to a restart.
+pub fn reload_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    if !process_running() { return start_core_ready(s, dir) }
+    if reload_config(s, config_path(dir)) {
+        let groups = fetch_groups(s) ?? []
+        return (true, groups, "配置已热重载")
+    }
+    restart_core(s, dir)
+}
+
+/// Apply a fresh subscription and reload the core if it is running.
+pub fn update_and_reload(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
+    let (ok, msg) = update_subscription(s, dir)
+    if !ok { return (false, [], msg) }
+    if process_running() {
+        let (rok, groups, rmsg) = reload_core(s, dir)
+        return (rok, groups, "${msg}，${rmsg}")
+    }
+    (true, [], msg)
+}
+
+pub fn primary_nodes(groups: Vec<Group>) -> Vec<str> {
+    let out = Vec.new<str>()
+    let ix = match primary_group(groups) {
+        .Some(v) => v
+        .None => return out
+    }
+    let g = groups[ix]
+    for n in g.all {
+        if n == "DIRECT" || n == "REJECT" || n == "PASS" || n == "COMPATIBLE" { continue }
+        out.push(n.clone())
+        if out.len() >= MAX_NODES { break }
+    }
+    out
+}
+
+pub fn group_nodes(g: Group) -> Vec<str> {
+    let out = Vec.new<str>()
+    for n in g.all {
+        if n == "DIRECT" || n == "REJECT" || n == "PASS" || n == "COMPATIBLE" { continue }
+        out.push(n.clone())
+        if out.len() >= MAX_NODES { break }
+    }
+    out
+}
+
+
+
