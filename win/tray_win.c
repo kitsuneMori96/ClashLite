@@ -181,7 +181,8 @@ static void tray_show_menu(HWND hwnd) {
 
 static LRESULT CALLBACK tray_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_taskbar_created != 0u && msg == g_taskbar_created) {
-        // No notification-area icon to restore; the standard window owns the taskbar button.
+        g_icon_added = false;
+        g_icon_added = tray_add_icon();
         return 0;
     }
     switch (msg) {
@@ -255,9 +256,25 @@ static int tray_create(void) {
     if (g_taskbar_created == 0u) {
         g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     }
-    // The app lives in the taskbar (standard window), so no notification-area icon is added.
-    // The hidden window remains for the global hotkey and core-exit notification queue.
-    return g_hwnd != NULL ? 1 : 0;
+    // The panel is a standard taskbar window while open, and "收起" hides it to this tray icon.
+    if (g_icon == NULL) {
+        g_icon = (HICON)LoadImageW(
+            inst,
+            MAKEINTRESOURCEW(CL_ICON_ID),
+            IMAGE_ICON,
+            GetSystemMetrics(SM_CXSMICON),
+            GetSystemMetrics(SM_CYSMICON),
+            LR_DEFAULTCOLOR
+        );
+        g_icon_owned = g_icon != NULL;
+        if (g_icon == NULL) g_icon = LoadIconW(NULL, IDI_APPLICATION);
+    }
+    if (g_icon_added) {
+        tray_update_tip();
+        return 1;
+    }
+    g_icon_added = tray_add_icon();
+    return g_icon_added ? 1 : 0;
 }
 
 // Bring the already-running instance's panel to the foreground (called by a second launch).

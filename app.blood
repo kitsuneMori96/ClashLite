@@ -505,8 +505,8 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
             }
         }
         .HidePanel => {
-            // Minimise to the taskbar; hiding would make the taskbar-only app unreachable.
-            if !panel_minimize(app.host) { app.shown = false }
+            // Hide to the notification-area icon; tray left-click / exe relaunch restores it.
+            app.shown = false
         }
         .OpenSettings => {
             app.show_settings = true
