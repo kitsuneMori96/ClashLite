@@ -11,7 +11,7 @@ pub enum Job {
     Stop
     Restart
     UpdateSub
-    TestDelays { nodes: Vec<str> }
+    TestDelays { group: str, nodes: Vec<str> }
     Shutdown
 }
 
@@ -118,9 +118,9 @@ fn worker_main(dir: str, move b: Bus) needs { http.Client, SysWin, std.sys.Net, 
                         bus_post(b, WorkerEvent.Status { text: msg, error: !ok })
                         bus_post(b, WorkerEvent.Busy { on: false, text: "" })
                     }
-                    .TestDelays { nodes } => {
+                    .TestDelays { group, nodes } => {
                         bus_post(b, WorkerEvent.Busy { on: true, text: "正在测速…" })
-                        let items = test_delays(s, dir, nodes, DELAY_TIMEOUT_MS, 6u64)
+                        let items = test_delays(s, dir, group, nodes, DELAY_TIMEOUT_MS)
                         bus_post(b, WorkerEvent.Delays { items })
                         bus_post(b, WorkerEvent.Busy { on: false, text: "" })
                     }

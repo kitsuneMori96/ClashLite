@@ -6,7 +6,7 @@ namespace clashlite
 pub const CORE_READY_TIMEOUT_MS: u64 = 30_000u64
 pub const MIXED_READY_TIMEOUT_MS: u64 = 20_000u64
 pub const VALIDATE_TIMEOUT_MS: u64 = 30_000u64
-pub const DELAY_TIMEOUT_MS: u32 = 2_500u32
+pub const DELAY_TIMEOUT_MS: u32 = 1_500u32
 pub const MAX_NODES: u64 = 80u64
 
 pub fn file_exists(path: str) -> bool needs { std.sys.Fs } {

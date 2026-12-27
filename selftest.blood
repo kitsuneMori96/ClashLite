@@ -86,7 +86,7 @@ fn delay_probe(s: Settings, dir: str, groups: Vec<Group>) -> str needs { http.Cl
         nodes.push(n.clone())
         if nodes.len() >= 6u64 { break }
     }
-    let d = test_delays(s, dir, nodes, 2000u32, 6u64)
+    let d = test_delays(s, dir, g.name, nodes, 2000u32)
     let ok = 0i32
     let min: i32 = 2147483647i32
     for kv in d {

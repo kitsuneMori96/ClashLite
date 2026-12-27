@@ -390,7 +390,8 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
 
         // Footer actions
         v.row("footer", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
-            v.button_box("test", "测速", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .TestDelays)
+            let test_label = if app.busy && app.busy_text.contains("测速") { "测速中…" } else { "测速" }
+            v.button_box("test", test_label, .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .TestDelays)
             v.button_box("sub", "更新订阅", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .UpdateSub)
             v.button_box("restart", "重启内核", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .RestartCore)
         })
@@ -452,7 +453,7 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
                         app.busy = true
                         app.busy_text = "正在测速…"
                         app.delays = []
-                        enqueue_job(jobs, Job.TestDelays { nodes })
+                        enqueue_job(jobs, Job.TestDelays { group: g.name.clone(), nodes })
                     }
                 }
                 .None => {

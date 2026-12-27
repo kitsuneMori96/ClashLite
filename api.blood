@@ -193,50 +193,69 @@ fn delay_from_body(body: str) -> i32 {
     if n == 0u64 { -1i32 } else { n.to_i32() }
 }
 
-/// Measure delays for many nodes at once (bounded in-flight) and return `(node, ms)` in input order.
-pub fn test_delays(s: Settings, dir: str, nodes: Vec<str>, timeout_ms: u32, max_in_flight: u64) -> Vec<(str, i32)> needs { http.Client, std.sys.Clock, std.sys.Fs } {
+fn parse_group_delays(json: str) -> Vec<(str, i32)> {
+    let out = Vec.new<(str, i32)>()
+    let root = try { std.json.decode_value_bytes(std.bytes.of_str(json), 256u64)? } catch { std.json.Bad { .. } => return out }
+    if root is .Object { keys, values } {
+        let i: u64 = 0u64
+        while i < keys.len() && i < values.len() {
+            let ms = match values[i].as_u64() {
+                .Some(n) => if n > 2147483647u64 { 2147483647i32 } else { n.to_i32() }
+                .None => 0i32
+            }
+            if ms > 0i32 { out.push((keys[i].clone(), ms)) }
+            i += 1u64
+        }
+    }
+    out
+}
+
+fn delay_map_get(map: Vec<(str, i32)>, node: str) -> i32 {
+    for kv in map {
+        if kv.0 == node { return kv.1 }
+    }
+    -1i32
+}
+
+/// Test every node in a group in one controller call. mihomo runs the group's delay probes
+/// concurrently, so wall time stays near one timeout instead of serialising per node.
+pub fn test_delays(s: Settings, dir: str, group: str, nodes: Vec<str>, timeout_ms: u32) -> Vec<(str, i32)> needs { http.Client, std.sys.Clock, std.sys.Fs } {
     let out = Vec.new<(str, i32)>()
     if nodes.is_empty() { return out }
-    let batch = if max_in_flight == 0u64 { 1u64 } else { max_in_flight }
     let started_ns = std.time.wall_ns()
-    let reqs = Vec.new<http.ClientRequest>()
-    for n in nodes {
-        let path = "/proxies/${url_encode(n)}/delay?timeout=${timeout_ms}&url=${url_encode(DELAY_TEST_URL)}"
-        let req0 = http.ClientRequest.get(api_url(s, path))
-        let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => continue, http.InvalidHeader.BadNameByte { .. } => continue, http.InvalidHeader.BadValueByte { .. } => continue, http.InvalidHeader.EmptyBearerToken => continue }
-        reqs.push(move req)
+    let path = "/group/${url_encode(group)}/delay?timeout=${timeout_ms}&url=${url_encode(DELAY_TEST_URL)}"
+    let req0 = http.ClientRequest.get(api_url(s, path))
+    let req = try { req0.with_bearer(s.controller_secret)? } catch { http.InvalidHeader.EmptyName => { for n in nodes { out.push((n.clone(), -2i32)) }; return out }, http.InvalidHeader.BadNameByte { .. } => { for n in nodes { out.push((n.clone(), -2i32)) }; return out }, http.InvalidHeader.BadValueByte { .. } => { for n in nodes { out.push((n.clone(), -2i32)) }; return out }, http.InvalidHeader.EmptyBearerToken => { for n in nodes { out.push((n.clone(), -2i32)) }; return out } }
+    let result = try { http.Client.execute(req)? } catch { http.ClientError.Request { .. } => { for n in nodes { out.push((n.clone(), -2i32)) }; return out }, http.ClientError.Response { .. } => { for n in nodes { out.push((n.clone(), -2i32)) }; return out } }
+    let (status, body) = response_parts(std.Result.Ok { value: result })
+    let map = match body {
+        .Some(b) => if status >= 200i32 && status < 300i32 { parse_group_delays(b) } else { [] }
+        .None => []
     }
     let detail = ""
     let ok_count = 0i32
     let fail_count = 0i32
-    if !reqs.is_empty() {
-        let results = http.Client.execute_all(reqs, batch)
-        let i: u64 = 0u64
-        while i < nodes.len() && i < results.len() {
-            let (status, body) = response_parts(results[i])
-            let ms = match body {
-                .Some(b) => delay_from_body(b)
-                .None => -1i32
-            }
-            if ms >= 0i32 {
-                ok_count += 1i32
-                if detail.len() < 2000u64 { detail.push(" ${nodes[i].clone()}=${ms}ms") }
-            } else {
-                fail_count += 1i32
-                if detail.len() < 2000u64 {
-                    if status > 0i32 {
-                        detail.push(" ${nodes[i].clone()}=http${status}")
-                    } else {
-                        detail.push(" ${nodes[i].clone()}=noresponse")
-                    }
+    for n in nodes {
+        let ms = delay_map_get(map, n)
+        if ms >= 0i32 {
+            ok_count += 1i32
+            if detail.len() < 2000u64 { detail.push(" ${n.clone()}=${ms}ms") }
+        } else {
+            fail_count += 1i32
+            if detail.len() < 2000u64 {
+                if status >= 200i32 && status < 300i32 {
+                    detail.push(" ${n.clone()}=timeout")
+                } else if status > 0i32 {
+                    detail.push(" ${n.clone()}=http${status}")
+                } else {
+                    detail.push(" ${n.clone()}=noresponse")
                 }
             }
-            out.push((nodes[i].clone(), ms))
-            i += 1u64
         }
+        out.push((n.clone(), ms))
     }
     let elapsed_ms = (std.time.wall_ns() - started_ns) / 1_000_000i64
-    let _ = app_log(dir, "delay_test nodes=${nodes.len()} requests=${out.len()} timeout=${timeout_ms} batch=${batch} ok=${ok_count} fail=${fail_count} elapsed=${elapsed_ms}ms${detail}")
+    let _ = app_log(dir, "delay_test group=${group} nodes=${nodes.len()} timeout=${timeout_ms} ok=${ok_count} fail=${fail_count} elapsed=${elapsed_ms}ms${detail}")
     out
 }
 
