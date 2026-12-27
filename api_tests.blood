@@ -13,6 +13,23 @@ test "parse groups filters types sorts and extracts now/all" {
     assert groups[2u64].all[1u64] == "b"
 }
 
+test "reorder_groups follows config order and appends leftovers" {
+    let g0 = Group { name: "A", kind: "Selector", now: "", all: [] }
+    let g1 = Group { name: "GLOBAL", kind: "Selector", now: "", all: [] }
+    let g2 = Group { name: "选择节点", kind: "Selector", now: "", all: [] }
+    let groups = Vec.new<Group>()
+    groups.push(g0)
+    groups.push(g1)
+    groups.push(g2)
+    let order = Vec.new<str>()
+    order.push("选择节点")
+    let out = reorder_groups(groups, order)
+    assert out.len() == 3u64
+    assert out[0u64].name == "选择节点"
+    assert out[1u64].name == "A"
+    assert out[2u64].name == "GLOBAL"
+}
+
 test "primary group prefers selector containing the CJK word" {
     let g0 = Group { name: "GLOBAL", kind: "Selector", now: "", all: ["a", "b"] }
     let g1 = Group { name: "Auto", kind: "URLTest", now: "a", all: ["a"] }

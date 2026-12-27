@@ -122,7 +122,7 @@ pub fn start_core_ready(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs 
         return (false, [], "缺少配置且没有缓存订阅")
     }
     if process_running() {
-        let groups = fetch_groups(s) ?? []
+        let groups = fetch_groups(s, dir) ?? []
         return (true, groups, "内核运行中")
     }
     let cfg = config_path(dir)
@@ -143,7 +143,7 @@ pub fn start_core_ready(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs 
         return (false, [], "控制器未在 30 秒内就绪")
     }
     let _ = port_wait(s.mixed_port, MIXED_READY_TIMEOUT_MS)
-    let groups = fetch_groups(s) ?? []
+    let groups = fetch_groups(s, dir) ?? []
     (true, groups, "内核已启动")
 }
 
@@ -171,7 +171,7 @@ pub fn restart_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { ht
 pub fn reload_core(s: Settings, dir: str) -> (bool, Vec<Group>, str) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena } {
     if !process_running() { return start_core_ready(s, dir) }
     if reload_config(s, config_path(dir)) {
-        let groups = fetch_groups(s) ?? []
+        let groups = fetch_groups(s, dir) ?? []
         return (true, groups, "配置已热重载")
     }
     restart_core(s, dir)

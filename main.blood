@@ -50,13 +50,17 @@ fn run_ui(
     jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>,
     events: std.sync.Shared<std.sync.Mutex<Vec<WorkerEvent>>>,
     host_cell: std.sync.Shared<std.sync.Mutex<u64>>,
-) -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.sys.Env, std.mem.Arena } {
+) -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.sys.Env, std.sys.Fs, std.mem.Arena } {
     let r = ui.app.Runner.open<Win, Msg>()
     defer r.close()
     r.set_quit_policy(ui.app.QuitPolicy.Explicit)
     r.set_idle_wait_ms(500u64)
     let app = app_new(settings, dir)
-    if std.sys.Env.var_non_empty("CLASHLITE_SHOW") is .Some(_) { app.shown = true }
+    // Launching the exe shows the panel; set CLASHLITE_SHOW=0 for a tray-only start.
+    app.shown = match std.sys.Env.var_non_empty("CLASHLITE_SHOW") {
+        .Some(v) => v != "0"
+        .None => true
+    }
     let host: u64 = 0u64
     let spec_shown = false
     let placed = false
@@ -247,10 +251,9 @@ fn run_gui() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.task
     let host_cell = std.sync.Shared.new_mutex<u64>(0u64)
     let code: u8 = 0u8
     scope {
-        let worker_settings = clone_settings(settings)
         let worker_dir = dir.clone()
         let t = fork {
-            worker_main(worker_settings, worker_dir, Bus {
+            worker_main(worker_dir, Bus {
                 jobs: jobs.share(),
                 events: events.share(),
                 host: host_cell.share()

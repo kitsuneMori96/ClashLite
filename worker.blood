@@ -41,7 +41,7 @@ pub fn enqueue_job(jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>, move job: Jo
     std.sync.Shared.with_mutex(jobs, |mut v: Vec<Job>| -> () { v.push(move job) })
 }
 
-fn worker_main(s: Settings, dir: str, move b: Bus) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena, TrayWin } {
+fn worker_main(dir: str, move b: Bus) needs { http.Client, SysWin, std.sys.Net, std.sys.Clock, std.sys.Fs, std.mem.Arena, TrayWin } {
     defer std.sync.Shared.release_mutex(move b.jobs)
     defer std.sync.Shared.release_mutex(move b.events)
     defer std.sync.Shared.release_mutex(move b.host)
@@ -52,6 +52,8 @@ fn worker_main(s: Settings, dir: str, move b: Bus) needs { http.Client, SysWin, 
         })
         match got {
             .Some(job) => {
+                // Reload settings from disk for each job so UI edits (e.g. subscription URL) apply.
+                let s = load_settings(dir)
                 match move job {
                     .Boot => {
                         bus_post(b, WorkerEvent.Busy { on: true, text: "正在启动内核…" })
@@ -65,7 +67,7 @@ fn worker_main(s: Settings, dir: str, move b: Bus) needs { http.Client, SysWin, 
                     }
                     .Refresh => {
                         if process_running() {
-                            match fetch_groups(s) {
+                            match fetch_groups(s, dir) {
                                 .Some(groups) => bus_post(b, WorkerEvent.Groups { groups })
                                 .None => {}
                             }

@@ -34,7 +34,7 @@ fn proxy_http_status(port: u16) -> i32 needs { std.sys.Net } {
     parse_http_status(text)
 }
 
-fn select_roundtrip(s: Settings, groups: Vec<Group>) -> str needs { http.Client } {
+fn select_roundtrip(s: Settings, dir: str, groups: Vec<Group>) -> str needs { http.Client, std.sys.Fs } {
     for g in groups {
         if g.kind != "Selector" || g.name == "GLOBAL" || g.all.len() < 2u64 || g.now.len() == 0u64 { continue }
         let target = ""
@@ -44,7 +44,7 @@ fn select_roundtrip(s: Settings, groups: Vec<Group>) -> str needs { http.Client 
         if !found { continue }
         let _ = select_node(s, g.name, target)
         let now = ""
-        let after = fetch_groups(s) ?? []
+        let after = fetch_groups(s, dir) ?? []
         for g2 in after {
             if g2.name == g.name { now = g2.now.clone() }
         }
@@ -149,12 +149,12 @@ pub fn run_selftest(port_override: Option<u16>) -> u8 needs { http.Client, SysWi
             let v = controller_version(s) ?? ""
             let vt = if v.len() > 200u64 { v[0u64..200u64].clone() } else { v }
             sb.push("version=${vt}\n")
-            let gs = fetch_groups(s) ?? []
+            let gs = fetch_groups(s, dir) ?? []
             sb.push("groups=${gs.len()}\n")
             if gs.len() > 0u64 {
                 sb.push("first_group=${gs[0u64].name} now=${gs[0u64].now}\n")
             }
-            let sr = select_roundtrip(s, gs)
+            let sr = select_roundtrip(s, dir, gs)
             sb.push("select_test=${sr}\n")
             let dp = delay_probe(s, gs)
             sb.push("delay_probe=${dp}\n")

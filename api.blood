@@ -47,9 +47,45 @@ pub fn controller_version(s: Settings) -> Option<str> needs { http.Client } {
     api_get(s, "/version")
 }
 
-pub fn fetch_groups(s: Settings) -> Option<Vec<Group>> needs { http.Client } {
+fn index_used(used: Vec<u64>, ix: u64) -> bool {
+    for u in used {
+        if u == ix { return true }
+    }
+    false
+}
+
+/// Reorder groups to match the subscription's `proxy-groups` declaration order (primary group
+/// first), with any groups not listed there appended in their parsed order.
+pub fn reorder_groups(groups: Vec<Group>, order: Vec<str>) -> Vec<Group> {
+    let out = Vec.new<Group>()
+    let used = Vec.new<u64>()
+    for name in order {
+        let i: u64 = 0u64
+        while i < groups.len() {
+            if groups[i].name == name && !index_used(used, i) {
+                out.push(clone_group(groups[i]))
+                used.push(i)
+                break
+            }
+            i += 1u64
+        }
+    }
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if !index_used(used, i) { out.push(clone_group(groups[i])) }
+        i += 1u64
+    }
+    out
+}
+
+pub fn fetch_groups(s: Settings, dir: str) -> Option<Vec<Group>> needs { http.Client, std.sys.Fs } {
     let body = api_get(s, "/proxies")?
-    Option.Some(parse_groups(body))
+    let groups = parse_groups(body)
+    let order = match read_text_file(config_path(dir)) {
+        .Some(raw) => config_group_order(raw)
+        .None => Vec.new<str>()
+    }
+    Option.Some(reorder_groups(groups, order))
 }
 
 fn node_allowed_type(kind: str) -> bool {

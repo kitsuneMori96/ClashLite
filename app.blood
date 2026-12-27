@@ -9,7 +9,7 @@ pub const PANEL_H: f32 = 660.0
 pub const MAX_GROUP_BUTTONS: u64 = 3u64
 pub const MAX_TEST_NODES: u64 = 24u64
 
-@derive(Copy, Eq, Show)
+@derive(Eq, Show)
 pub enum Msg {
     ToggleProxy
     ToggleCore
@@ -22,6 +22,10 @@ pub enum Msg {
     GroupPagePrev
     GroupPageNext
     HidePanel
+    OpenSettings
+    CloseSettings
+    SetSubUrl { text: str }
+    SaveSub
     Quit
 }
 
@@ -43,11 +47,18 @@ pub struct App {
     pub booted: bool = false
     pub want_proxy: bool = false
     pub just_enabled_proxy: bool = false
+    pub show_settings: bool = false
+    pub sub_url_edit: str = ""
     pub quit: bool = false
 }
 
 pub fn app_new(settings: Settings, dir: str) -> App {
-    App { settings: clone_settings(settings), dir: dir.clone(), groups: [] }
+    App {
+        settings: clone_settings(settings)
+        dir: dir.clone()
+        groups: []
+        sub_url_edit: settings.subscription_url.clone()
+    }
 }
 
 /// True only when the Windows system proxy is enabled AND points at our mixed port.
@@ -271,9 +282,35 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
             } else {
                 v.text("state", "已停止", pill_off)
             }
+            v.button_styled("settings", "订阅", btn_small, .OpenSettings)
             v.button_styled("hide", "收起", btn_small, .HidePanel)
         })
 
+        if app.show_settings {
+            let field_id = v.scope_id().child("sub_url")
+            let input_style = v.style(ui.Style {
+                bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(12.0, 10.0),
+                font: ui.Font.sized(14.0, ui.FACE_REGULAR), color: .Some(text),
+                border_w: 1.0, border: .Some(ui.Color.from_rgb(0x334155u32, 1.0)), focus_for: field_id
+            })
+            v.col("settings", ui.Box { w: .Fill, h: .Fill, gap: 12.0 }, { mut v =>
+                v.text("set_title", "订阅设置", title_style)
+                v.text("set_label", "订阅地址（支持 http/https 链接）", sub_style)
+                v.field("sub_url", "订阅地址", app.sub_url_edit, ui.FieldSpec {
+                    h: ui.Sizing.Fixed { pt: 50.0 }, style: input_style
+                }, |move next| Msg.SetSubUrl { text: next })
+                if app.error {
+                    let err_style = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(bad) })
+                    v.text("set_error", app.status.clone(), err_style)
+                } else {
+                    v.text("set_hint", "保存后写入 settings.json，并立即下载更新订阅。", sub_style)
+                }
+                v.row("set_actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, { mut v =>
+                    v.button_box("set_cancel", "取消", .Fill, ui.Sizing.Fixed { pt: 54.0 }, btn_style, .CloseSettings)
+                    v.button_box("set_save", "保存并更新", .Fill, ui.Sizing.Fixed { pt: 54.0 }, btn_accent, .SaveSub)
+                })
+            })
+        } else {
         // Primary switches: big touch targets
         v.row("actions", ui.Box { w: .Fill, h: .Hug, gap: 10.0 }, { mut v =>
             if app.running {
@@ -355,10 +392,11 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
             v.button_box("sub", "更新订阅", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .UpdateSub)
             v.button_box("restart", "重启内核", .Fill, ui.Sizing.Fixed { pt: 52.0 }, btn_style, .RestartCore)
         })
+        }
     }
 }
 
-pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> ui.Cmds<Msg> needs { http.Client, SysWin, TrayWin } {
+pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: std.sync.Shared<std.sync.Mutex<Vec<Job>>>) -> ui.Cmds<Msg> needs { http.Client, SysWin, TrayWin, std.sys.Fs } {
     match msg {
         .ToggleProxy => {
             if app.proxy_on() {
@@ -457,6 +495,33 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
             }
         }
         .HidePanel => app.shown = false
+        .OpenSettings => {
+            app.show_settings = true
+            app.sub_url_edit = app.settings.subscription_url.clone()
+            app.error = false
+        }
+        .CloseSettings => {
+            app.show_settings = false
+            app.error = false
+        }
+        .SetSubUrl { text } => {
+            app.sub_url_edit = text
+            if app.error { app.error = false }
+        }
+        .SaveSub => {
+            let url = app.sub_url_edit.trim()
+            if url.len() == 0u64 || (!url.starts_with("http://") && !url.starts_with("https://")) {
+                app.status = "订阅地址需以 http:// 或 https:// 开头"
+                app.error = true
+            } else {
+                app.settings.subscription_url = url.clone()
+                save_settings(app.dir, app.settings)
+                app.show_settings = false
+                app.status = "正在更新订阅…"
+                app.error = false
+                enqueue_job(jobs, .UpdateSub)
+            }
+        }
         .Quit => {
             app.quit = true
             cmds.quit()

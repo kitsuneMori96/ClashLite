@@ -18,6 +18,14 @@ test "rebuild strips managed keys and keeps profile sections" {
     assert out.contains("rules:\n  - DOMAIN,x.example,DIRECT\n")
 }
 
+test "config_group_order reads proxy-groups declaration order" {
+    let raw = "proxies:\n  - name: p\nproxy-groups:\n  - name: \"选择节点\"\n    type: select\n    proxies: [a]\n  - name: Other\n    type: url-test\nrules:\n  - MATCH,DIRECT\n"
+    let names = config_group_order(raw)
+    assert names.len() == 2u64
+    assert names[0u64] == "选择节点"
+    assert names[1u64] == "Other"
+}
+
 test "secret quotes are removed" {
     let s = Settings { controller_secret: "a\"b" }
     let out = rebuild_config("proxies: []\n", s)
