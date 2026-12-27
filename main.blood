@@ -19,11 +19,9 @@ fn parse_u16(s: str) -> Option<u16> {
 
 fn panel_spec(shown: bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec {
-        kind: .FloatingPanel {
-            size: ui.app.Size.new(PANEL_W, PANEL_H),
-            origin: .None,
-            focus: ui.PanelFocus.Activating,
-            ignores_mouse: false,
+        kind: .Standard {
+            initial_size: ui.app.Size.new(PANEL_W, PANEL_H),
+            min: .Some(ui.app.Size.new(360.0, 480.0)),
             close: ui.app.ClosePolicy.Hide,
             visible: shown
         }
@@ -82,6 +80,7 @@ fn run_ui(
         if h != 0u64 && host != h {
             host = h
             TrayWin.handoff(h)
+            if !panel_touch_attach(h) { let _ = app_log(app.dir, "touch attach failed for host ${h}") }
             let _ = std.sync.Shared.with_mutex(host_cell, |mut v: u64| -> () { v = h })
             if !app.booted {
                 app.booted = true
@@ -99,10 +98,17 @@ fn run_ui(
             changed = true
             if ev == TRAY_EVENT_OPEN_PANEL {
                 app.shown = !app.shown
+                placed = false
                 if app.shown {
                     app.status = if app.running { "内核运行中" } else { "内核未运行" }
                     app.error = false
                 }
+            } else if ev == TRAY_EVENT_SHOW_PANEL {
+                // Clicking the exe again (or the hotkey) always shows and focuses the window.
+                app.shown = true
+                placed = false
+                if !app.running { app.status = "内核未运行" }
+                app.error = false
             } else if ev == TRAY_EVENT_QUIT {
                 quit_now = true
                 break
@@ -244,7 +250,7 @@ fn run_cli(args: Vec<str>) -> u8 needs { http.Client, SysWin, std.sys.Net, std.s
 fn run_gui() -> u8 needs { ui.WindowHost, TrayWin, SysWin, http.Client, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.mem.Arena } {
     if !single_instance() {
         let d = data_dir()
-        let _ = app_log(d, "second instance ignored (already running)")
+        let _ = app_log(d, "second instance: requested existing panel show")
         return 0u8
     }
     tray_start()

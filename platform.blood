@@ -14,6 +14,7 @@ shareable extern service TrayWin {
     fn wake(host: u64) -> u64 = "cl_tray_wake"
     fn panel_place(host: u64) -> i32 = "cl_panel_place"
     fn panel_visible(host: u64) -> i32 = "cl_panel_visible"
+    fn touch_attach(host: u64) -> i32 = "cl_touch_attach"
 }
 
 shareable extern service SysWin {
@@ -35,6 +36,7 @@ pub const TRAY_EVENT_NONE: i32 = 0i32
 pub const TRAY_EVENT_OPEN_PANEL: i32 = -1i32
 pub const TRAY_EVENT_QUIT: i32 = -2i32
 pub const TRAY_EVENT_CORE_EXIT: i32 = -3i32
+pub const TRAY_EVENT_SHOW_PANEL: i32 = -4i32
 
 /// `CStr.from_str` fails only on embedded NUL bytes; replace those defensively with "".
 priv fn safe_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
@@ -56,6 +58,9 @@ pub fn tray_poll_event() -> i32 needs { TrayWin } { TrayWin.poll_event() }
 pub fn panel_place(host: u64) needs { TrayWin } { let _ = TrayWin.panel_place(host) }
 
 pub fn panel_visible(host: u64) -> bool needs { TrayWin } { TrayWin.panel_visible(host) != 0i32 }
+
+/// Enable finger-drag scrolling and tap support on the panel window.
+pub fn panel_touch_attach(host: u64) -> bool needs { TrayWin } { TrayWin.touch_attach(host) != 0i32 }
 
 pub fn proxy_enabled() -> bool needs { SysWin } { SysWin.proxy_enabled() != 0i32 }
 

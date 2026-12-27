@@ -18,6 +18,7 @@
 
 int32_t cl_process_running(void);
 void cl_tray_notify_core_exit(void);
+int32_t cl_tray_request_show(void);
 
 static const wchar_t CL_INET_KEY[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
 static HANDLE g_mutex = NULL;
@@ -147,6 +148,8 @@ int32_t cl_single_instance(void) {
     if (m == NULL) return 0;
     if (GetLastError() == ERROR_ALREADY_EXISTS) {
         CloseHandle(m);
+        // A second launch (e.g. clicking the exe while hidden) must bring the UI back.
+        (void)cl_tray_request_show();
         return 0;
     }
     g_mutex = m;
