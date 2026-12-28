@@ -240,13 +240,13 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
         font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(bad)
     })
     let node_style = v.style(ui.Style {
-        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0),
-        font: ui.Font.sized(15.0, ui.FACE_REGULAR), color: .Some(text),
+        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(text),
         hover_bg: .Some(card_hi), pressed_bg: .Some(card_hi)
     })
     let node_sel = v.style(ui.Style {
-        bg: .Some(accent_soft), radius: 10.0, pad: ui.Insets.xy(12.0, 8.0),
-        font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xbfdbfeu32, 1.0)),
+        bg: .Some(accent_soft), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xbfdbfeu32, 1.0)),
         hover_bg: .Some(accent_soft), pressed_bg: .Some(accent_soft)
     })
     let group_sel = v.style(ui.Style {
@@ -365,15 +365,29 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
                     v.text("nodes_now", "当前：${g.now}", sub_style)
                 })
                 v.scroll("nodes", ui.Box { w: .Fill, h: .Fill, gap: 8.0 }, { mut v =>
-                    let ni: u64 = 0u64
-                    while ni < g.all.len() {
-                        let node = g.all[ni].clone()
-                        let selected = node == g.now
-                        let suffix = delay_suffix(app.delays, node)
-                        let label = if selected { "● ${node}${suffix}" } else { "   ${node}${suffix}" }
-                        let st = if selected { node_sel } else { node_style }
-                        v.button_box("n${ni}", label, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st, Msg.SelectNode { ix: ni })
-                        ni += 1u64
+                    let row: u64 = 0u64
+                    while row * 2u64 < g.all.len() {
+                        let left_ix = row * 2u64
+                        let right_ix = left_ix + 1u64
+                        v.row("nrow${row}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
+                            let node = g.all[left_ix].clone()
+                            let selected = node == g.now
+                            let suffix = delay_suffix(app.delays, node)
+                            let label = if selected { "● ${node}${suffix}" } else { "${node}${suffix}" }
+                            let st = if selected { node_sel } else { node_style }
+                            v.button_box("n${left_ix}", label, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st, Msg.SelectNode { ix: left_ix })
+                            if right_ix < g.all.len() {
+                                let node_r = g.all[right_ix].clone()
+                                let selected_r = node_r == g.now
+                                let suffix_r = delay_suffix(app.delays, node_r)
+                                let label_r = if selected_r { "● ${node_r}${suffix_r}" } else { "${node_r}${suffix_r}" }
+                                let st_r = if selected_r { node_sel } else { node_style }
+                                v.button_box("n${right_ix}", label_r, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st_r, Msg.SelectNode { ix: right_ix })
+                            } else {
+                                v.spacer("npad${row}", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 50.0 })
+                            }
+                        })
+                        row += 1u64
                     }
                 })
             }
