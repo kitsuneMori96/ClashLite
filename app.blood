@@ -191,10 +191,10 @@ fn delay_for(delays: Vec<(str, i32)>, node: str) -> Option<i32> {
     Option.None
 }
 
-fn delay_suffix(delays: Vec<(str, i32)>, node: str) -> str {
+fn delay_text(delays: Vec<(str, i32)>, node: str) -> str {
     match delay_for(delays, node) {
         .Some(ms) => {
-            if ms < 0i32 { "   · 超时" } else { "   · ${ms}ms" }
+            if ms < 0i32 { "超时" } else { "${ms}ms" }
         }
         .None => ""
     }
@@ -240,14 +240,20 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
         font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(bad)
     })
     let node_style = v.style(ui.Style {
-        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
+        bg: .Some(card), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), clip_children: true,
         font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(text),
         hover_bg: .Some(card_hi), pressed_bg: .Some(card_hi)
     })
     let node_sel = v.style(ui.Style {
-        bg: .Some(accent_soft), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
+        bg: .Some(accent_soft), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0), clip_children: true,
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xbfdbfeu32, 1.0)),
         hover_bg: .Some(accent_soft), pressed_bg: .Some(accent_soft)
+    })
+    let node_text = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR), color: .Some(text)
+    })
+    let node_text_sel = v.style(ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ui.Color.from_rgb(0xbfdbfeu32, 1.0))
     })
     let group_sel = v.style(ui.Style {
         bg: .Some(accent), radius: 10.0, pad: ui.Insets.xy(10.0, 8.0),
@@ -372,17 +378,27 @@ fn draw_panel(app: App, mut v: ui.View<Msg>) needs { SysWin } {
                         v.row("nrow${row}", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }, { mut v =>
                             let node = g.all[left_ix].clone()
                             let selected = node == g.now
-                            let suffix = delay_suffix(app.delays, node)
-                            let label = if selected { "● ${node}${suffix}" } else { "${node}${suffix}" }
+                            let name = if selected { "● ${node}" } else { node.clone() }
+                            let delay = delay_text(app.delays, node)
                             let st = if selected { node_sel } else { node_style }
-                            v.button_box("n${left_ix}", label, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st, Msg.SelectNode { ix: left_ix })
+                            let txt_st = if selected { node_text_sel } else { node_text }
+                            v.row("n${left_ix}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 50.0 }, gap: 4.0, align: ui.Align.Center, style: st }, { mut v =>
+                                v.on_click(Msg.SelectNode { ix: left_ix })
+                                v.text_box("nm", name, ui.Sizing.Fill, ui.Sizing.Hug, txt_st)
+                                v.text("dl", delay, txt_st)
+                            })
                             if right_ix < g.all.len() {
                                 let node_r = g.all[right_ix].clone()
                                 let selected_r = node_r == g.now
-                                let suffix_r = delay_suffix(app.delays, node_r)
-                                let label_r = if selected_r { "● ${node_r}${suffix_r}" } else { "${node_r}${suffix_r}" }
+                                let name_r = if selected_r { "● ${node_r}" } else { node_r.clone() }
+                                let delay_r = delay_text(app.delays, node_r)
                                 let st_r = if selected_r { node_sel } else { node_style }
-                                v.button_box("n${right_ix}", label_r, .Fill, ui.Sizing.Fixed { pt: 50.0 }, st_r, Msg.SelectNode { ix: right_ix })
+                                let txt_st_r = if selected_r { node_text_sel } else { node_text }
+                                v.row("n${right_ix}", ui.Box { w: .Fill, h: ui.Sizing.Fixed { pt: 50.0 }, gap: 4.0, align: ui.Align.Center, style: st_r }, { mut v =>
+                                    v.on_click(Msg.SelectNode { ix: right_ix })
+                                    v.text_box("nm", name_r, ui.Sizing.Fill, ui.Sizing.Hug, txt_st_r)
+                                    v.text("dl", delay_r, txt_st_r)
+                                })
                             } else {
                                 v.spacer("npad${row}", ui.Sizing.Fill, ui.Sizing.Fixed { pt: 50.0 })
                             }
