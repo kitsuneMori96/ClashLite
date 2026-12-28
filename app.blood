@@ -568,7 +568,7 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
             } else {
                 app.settings.subscription_url = url.clone()
                 save_settings(app.dir, app.settings)
-                let _ = app_log(app.dir, "subscription url saved url=${url}")
+                let _ = app_log(app.dir, "subscription url saved host=${redact_sub_url(url)}")
                 app.show_settings = false
                 app.status = "正在更新订阅…"
                 app.error = false

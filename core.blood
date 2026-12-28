@@ -87,13 +87,26 @@ pub fn validate_config(dir: str, cfg_path: str) -> bool needs { SysWin, std.sys.
     rc == 0i32
 }
 
+/// Log only the subscription host: the path/query usually carries the secret token.
+pub fn redact_sub_url(url: str) -> str {
+    let scheme_end = if url.starts_with("https://") { 8u64 } else if url.starts_with("http://") { 7u64 } else { 0u64 }
+    let rest = url[scheme_end..url.len()]
+    let host_end = try { rest.find("/")? } catch { std.NotFound { .. } => rest.len() }
+    let host = rest[0u64..host_end].clone()
+    if scheme_end == 8u64 { "https://${host}/…" } else if scheme_end == 7u64 { "http://${host}/…" } else { "<invalid>" }
+}
+
 /// Download the subscription, validate it and atomically replace the profile and config.
 /// Returns `(ok, message)`.
 pub fn update_subscription(s: Settings, dir: str) -> (bool, str) needs { http.Client, SysWin, std.sys.Fs, std.sys.Clock, std.mem.Arena } {
-    let _ = app_log(dir, "subscription download start url=${s.subscription_url}")
+    if s.subscription_url.len() == 0u64 {
+        return (false, "请先在设置中填写订阅地址")
+    }
+    let log_url = redact_sub_url(s.subscription_url)
+    let _ = app_log(dir, "subscription download start url=${log_url}")
     let raw = match download_subscription(s) {
         .Some(v) => v
-        .None => { app_log(dir, "subscription download failed url=${s.subscription_url}"); return (false, "订阅下载失败") }
+        .None => { app_log(dir, "subscription download failed url=${log_url}"); return (false, "订阅下载失败") }
     }
     let _ = app_log(dir, "subscription downloaded bytes=${raw.len()}")
     if !std.text.ascii_lower_str(raw).contains("proxies:") {

@@ -2,6 +2,7 @@ namespace clashlite
 
 // Settings and data paths. Kept compatible with the original C# ClashLite `settings.json`.
 
+// No subscription URL is embedded in the binary: users configure their own in 设置 or settings.json.
 pub const DEFAULT_SUB_URL: str = ""
 pub const DEFAULT_MIXED_PORT: u16 = 7890u16
 pub const DEFAULT_CONTROLLER_PORT: u16 = 9090u16
