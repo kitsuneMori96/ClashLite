@@ -58,6 +58,7 @@ $bloodCandidates = @(
     $Blood,
     $env:BLOOD_EXE,
     $(if ($env:BLOOD_HOME) { Join-Path $env:BLOOD_HOME 'bin\blood.exe' }),
+    'D:\soft\SDK\blood\bin\blood.exe',
     $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\Blood\bin\blood.exe' }),
     $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE '.blood\bin\blood.exe' })
 )
