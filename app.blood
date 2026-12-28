@@ -7,7 +7,6 @@ namespace clashlite
 pub const PANEL_W: f32 = 440.0
 pub const PANEL_H: f32 = 660.0
 pub const MAX_GROUP_BUTTONS: u64 = 3u64
-pub const MAX_TEST_NODES: u64 = 24u64
 
 @derive(Eq, Show)
 pub enum Msg {
@@ -178,8 +177,15 @@ pub fn App.apply_event(mut app: App, move ev: WorkerEvent) needs { SysWin, std.s
         }
         .Groups { groups } => app.set_groups(move groups)
         .Delays { items } => {
-            app.delays = []
-            for it in items { app.delays.push((it.0.clone(), it.1)) }
+            // Merge by node name: tested nodes (including failures) replace old entries, results
+            // for nodes in other groups stay cached instead of being wiped on every test.
+            let merged = Vec.new<(str, i32)>()
+            for old in app.delays {
+                let replaced = for it in items { if it.0 == old.0 { break true } } else { false }
+                if !replaced { merged.push((old.0.clone(), old.1)) }
+            }
+            for it in items { merged.push((it.0.clone(), it.1)) }
+            app.delays = merged
         }
     }
 }
@@ -189,6 +195,10 @@ fn delay_for(delays: Vec<(str, i32)>, node: str) -> Option<i32> {
         if kv.0 == node { return Option.Some(kv.1) }
     }
     Option.None
+}
+
+fn testable_node(node: str) -> bool {
+    node != "DIRECT" && node != "REJECT" && node != "REJECT-DROP" && node != "PASS" && node != "COMPATIBLE"
 }
 
 fn delay_text(delays: Vec<(str, i32)>, node: str) -> str {
@@ -473,17 +483,16 @@ pub fn App.handle(mut app: App, move msg: Msg, move cmds: ui.Cmds<Msg>, jobs: st
                 .Some(g) => {
                     let nodes = Vec.new<str>()
                     for n in g.all {
-                        if n == "DIRECT" || n == "REJECT" || n == "PASS" || n == "COMPATIBLE" { continue }
-                        nodes.push(n.clone())
-                        if nodes.len() >= MAX_TEST_NODES { break }
+                        if !testable_node(n) { continue }
+                        let dup = for seen in nodes { if seen == n { break true } } else { false }
+                        if !dup { nodes.push(n.clone()) }
                     }
                     if nodes.is_empty() {
                         app.status = "当前分组没有可测速节点"
                         app.error = true
                     } else {
                         app.busy = true
-                        app.busy_text = "正在测速…"
-                        app.delays = []
+                        app.busy_text = "正在测速（${nodes.len()} 个节点）…"
                         enqueue_job(jobs, Job.TestDelays { group: g.name.clone(), nodes })
                     }
                 }

@@ -239,10 +239,10 @@ pub fn test_delays(s: Settings, dir: str, group: str, nodes: Vec<str>, timeout_m
         let ms = delay_map_get(map, n)
         if ms >= 0i32 {
             ok_count += 1i32
-            if detail.len() < 2000u64 { detail.push(" ${n.clone()}=${ms}ms") }
+            if detail.len() < 8000u64 { detail.push(" ${n.clone()}=${ms}ms") }
         } else {
             fail_count += 1i32
-            if detail.len() < 2000u64 {
+            if detail.len() < 8000u64 {
                 if status >= 200i32 && status < 300i32 {
                     detail.push(" ${n.clone()}=timeout")
                 } else if status > 0i32 {
